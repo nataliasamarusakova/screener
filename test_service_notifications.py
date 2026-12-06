@@ -1969,3 +1969,71 @@ def test_shadow_progress_refuses_signal_without_frozen_execution_snapshot(tmp_pa
 
     assert not any(item["outcome_event"] == "SIGNAL_PROGRESS" for item in store.signal_outcomes())
     assert not any(item["outcome_event"] == "SHADOW_EXIT_PROGRESS" for item in store.signal_outcomes())
+
+
+def test_short_signal_progress_uses_linear_entry_denominator_for_mfe_mae(tmp_path):
+    from screener.models import Candle
+    from screener.service import _record_signal_progress
+    from screener.storage import Store
+
+    store = Store(tmp_path / "data")
+    store.record_notification(
+        "BTCUSDT_PERP.A|SHORT A|1790000000000", recipient_key="recipient",
+        contract_type="PERPETUAL", event_group="BTCUSDT_PERP.A|SHORT A",
+        fingerprint="short-fp", event_state="ACTIVE", direction="SHORT",
+        invalidation_level=101.0, pair="BTCUSDT", scenario_code="SHORT_A",
+        delivery_status="SENT", entry_reference=100.0,
+        entry_reference_time_ms=1_790_000_000_000,
+        entry_reference_1h_open_time_ms=1_789_996_400_000,
+        entry_reference_type="BINANCE_FUTURES_LAST_CLOSED_1H_CLOSE",
+        strategy_version="1.1.0-p0", shadow_maker_fee_bps=2.0,
+        shadow_taker_fee_bps=5.0, shadow_entry_execution_type="TAKER",
+        shadow_exit_execution_type="TAKER", shadow_notional_usd=1_000.0,
+    )
+    active = store.active_notification_states(recipient_keys=["recipient"], contract_type="PERPETUAL")
+    candle = Candle(
+        open_time_ms=1_790_003_600_000, close_time_ms=1_790_007_199_999,
+        open=100.0, high=103.0, low=97.0, close=99.0,
+        volume=100.0, quote_volume=10_000.0, trades=10,
+    )
+
+    assert _record_signal_progress(store, active, {"BTCUSDT": [candle]}) == 1
+    progress = store.latest_signal_outcome(
+        store.signal_outcomes()[0]["signal_id"], outcome_event="SIGNAL_PROGRESS"
+    )
+    assert abs(progress["mfe_pct"] - 3.0) < 1e-9
+    assert abs(progress["mae_pct"] + 3.0) < 1e-9
+
+
+def test_event_invalidation_checks_intermediate_closed_hourly_candles(tmp_path):
+    from datetime import datetime, timezone
+    from screener.models import Candle
+    from screener.service import _event_invalidated
+
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    latest_open = (now_ms // 3_600_000) * 3_600_000 - 3_600_000
+    breach = Candle(
+        open_time_ms=latest_open - 3_600_000, close_time_ms=latest_open - 1,
+        open=100.0, high=101.0, low=97.0, close=98.0,
+        volume=1.0, quote_volume=1.0, trades=1,
+    )
+    recovered = Candle(
+        open_time_ms=latest_open, close_time_ms=latest_open + 3_599_999,
+        open=99.0, high=103.0, low=98.5, close=102.0,
+        volume=1.0, quote_volume=1.0, trades=1,
+    )
+    active = {
+        "direction": "LONG", "invalidation_level": 99.0,
+        "entry_reference_1h_open_time_ms": breach.open_time_ms - 3_600_000,
+    }
+    last = {
+        "open_time_ms": recovered.open_time_ms,
+        "close_time_ms": recovered.close_time_ms,
+        "close": recovered.close,
+    }
+
+    invalidated, level, breach_close = _event_invalidated(last, active, [breach, recovered])
+
+    assert invalidated is True
+    assert level == 99.0
+    assert breach_close == 98.0

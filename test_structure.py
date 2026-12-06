@@ -553,3 +553,21 @@ def test_breakout_retest_accepts_a_fresh_bullish_reaction_within_extension_limit
     assert result["retest_close_time_ms"] == values[4].close_time_ms
     assert result["retest_age_bars"] == len(values) - 1 - 4
     assert result["extension_atr"] == 1.0
+
+
+def test_breakout_retest_has_separate_max_age_from_search_lookback(monkeypatch):
+    import screener.structure as structure
+
+    values = [candle(i, 106, 104, 105) for i in range(15)]
+    values[2] = candle(2, 100, 98, 99)
+    values[3] = candle(3, 107, 101, 106)  # breakout
+    values[10] = candle(10, 101, 99.5, 100.5)  # retest four bars before latest
+    monkeypatch.setattr(structure, "confirmed_pivots", lambda *_args, **_kwargs: ([(2, 100.0)], []))
+    monkeypatch.setattr(structure, "atr", lambda *_args, **_kwargs: 2.0)
+
+    result = structure.breakout_and_retest(
+        values, "LONG", left=1, right=1, lookback=30,
+        retest_lookback=8, retest_max_age_bars=3,
+    )
+
+    assert result["confirmed"] is False
