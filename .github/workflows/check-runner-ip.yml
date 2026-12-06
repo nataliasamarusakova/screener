@@ -1,33 +1,41 @@
-name: Check Runner IP & Location
+name: Check EU Region & Binance Futures Access
 
 on:
   workflow_dispatch:   # Ручной запуск
-  push:                # Или автоматически при пуше в main
-    branches: [ main ]
 
 jobs:
-  check-ip:
+  check-eu-binance:
     runs-on: ubuntu-latest
+    location: 'Europe'   # Попытка запросить европейский регион (не гарантируется)
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Get public IP and geolocation (ipconfig.io)
+      - name: Show runner location environment variable
         run: |
-          echo "=== IP & Geolocation (ipconfig.io) ==="
-          curl -s https://ipconfig.io/json | jq .
+          echo "=== RUNNER_LOCATION (if set) ==="
+          echo "RUNNER_LOCATION=${RUNNER_LOCATION:-<not set>}"
 
-      - name: Get public IP and geolocation (ipinfo.io)
+      - name: Get public IP and geolocation
         run: |
-          echo "=== IP & Geolocation (ipinfo.io) ==="
+          echo "=== IP & Geolocation ==="
           curl -s https://ipinfo.io/json | jq .
 
-      - name: Show runner environment details
+      - name: Check access to Binance Futures API (ping)
+        id: binance_check
         run: |
-          echo "=== Runner OS & Architecture ==="
-          echo "OS: ${{ runner.os }}"
-          echo "Arch: ${{ runner.arch }}"
-          echo "=== Kernel & Network ==="
-          uname -a
-          echo "=== Hostname ==="
-          hostname
+          echo "=== Testing https://fapi.binance.com/fapi/v1/ping ==="
+          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" https://fapi.binance.com/fapi/v1/ping)
+          echo "HTTP status code: $HTTP_CODE"
+          echo "binance_status=$HTTP_CODE" >> $GITHUB_OUTPUT
+
+          if [ "$HTTP_CODE" = "451" ]; then
+            echo "❌ BLOCKED: HTTP 451 (Unavailable For Legal Reasons). This runner IP is geo-restricted."
+          elif [ "$HTTP_CODE" = "200" ]; then
+            echo "✅ SUCCESS: HTTP 200. Binance Futures API is reachable."
+          else
+            echo "⚠️ UNEXPECTED: HTTP $HTTP_CODE. Check response body for details."
+          fi
+
+      - name: Show full response headers (for 451 diagnosis)
+        if: steps.binance_check.outputs.binance_status == '451'
+        run: |
+          echo "=== Response headers from fapi.binance.com ==="
+          curl -s -D - -o /dev/null https://fapi.binance.com/fapi/v1/ping
