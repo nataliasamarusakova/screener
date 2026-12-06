@@ -60,6 +60,7 @@ DEFAULT_P1_CONFIG: dict[str, Any] = {
         "higher_low_min_rise_atr": 0.25,
         "higher_low_max_extension_atr": 2.0,
         "retest_lookback_bars": 8,
+        "retest_max_age_bars": 3,
         "retest_atr_tolerance": 0.25,
         "retest_max_extension_atr": 2.0,
         "weak_rejection_wick_body_ratio": 0.75,

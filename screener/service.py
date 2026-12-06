@@ -99,6 +99,7 @@ def _technical_for_symbol(
     right = int(structure_cfg.get("swing_right_bars", 2))
     lookback = int(structure_cfg.get("pivot_lookback_bars", 60))
     retest_lookback = int(structure_cfg.get("retest_lookback_bars", 8))
+    retest_max_age = int(structure_cfg.get("retest_max_age_bars", 3))
     atr_tolerance = float(structure_cfg.get("retest_atr_tolerance", 0.25))
     retest_max_extension_atr = float(structure_cfg.get("retest_max_extension_atr", 2.0))
 
@@ -139,12 +140,14 @@ def _technical_for_symbol(
         )
         result["trend_retest_long"] = breakout_and_retest(
             candles1h, "LONG", left=left, right=right, lookback=lookback,
-            retest_lookback=retest_lookback, atr_tolerance=atr_tolerance,
+            retest_lookback=retest_lookback, retest_max_age_bars=retest_max_age,
+            atr_tolerance=atr_tolerance,
             max_extension_atr=retest_max_extension_atr,
         )
         result["trend_retest_short"] = breakout_and_retest(
             candles1h, "SHORT", left=left, right=right, lookback=lookback,
-            retest_lookback=retest_lookback, atr_tolerance=atr_tolerance,
+            retest_lookback=retest_lookback, retest_max_age_bars=retest_max_age,
+            atr_tolerance=atr_tolerance,
             max_extension_atr=retest_max_extension_atr,
         )
         short_retest = result["trend_retest_short"]
@@ -907,8 +910,8 @@ def _record_signal_progress(
                 touched = candle.low <= level
                 breached = candle.close < level
             else:
-                current_mfe_pct = (entry / candle.low - 1.0) * 100.0 if candle.low > 0 else 0.0
-                current_mae_pct = (entry / candle.high - 1.0) * 100.0 if candle.high > 0 else 0.0
+                current_mfe_pct = ((entry - candle.low) / entry) * 100.0 if candle.low > 0 else 0.0
+                current_mae_pct = ((entry - candle.high) / entry) * 100.0 if candle.high > 0 else 0.0
                 touched = candle.high >= level
                 breached = candle.close > level
             mfe_pct = max(previous_mfe, current_mfe_pct)
@@ -1304,6 +1307,15 @@ def _signal_entry_metadata(result: ScenarioResult, settings: Settings) -> dict[s
     return metadata
 
 
+def _persisted_signal_entry_metadata(record: dict[str, Any]) -> dict[str, Any]:
+    """Copy the original signal snapshot during lifecycle recovery; never recompute fees."""
+    fields = (
+        "shadow_maker_fee_bps", "shadow_taker_fee_bps",
+        "shadow_entry_execution_type", "shadow_exit_execution_type", "shadow_notional_usd",
+    )
+    return {field: record[field] for field in fields if record.get(field) is not None}
+
+
 def _notification_group(result: ScenarioResult) -> str:
     # Compatible with the old v1.0.9 group key so existing notification history
     # remains active after deploying the lifecycle change.
@@ -1335,7 +1347,10 @@ def _event_group_parts(event_group: str) -> tuple[str, str, str]:
     return symbol, scenario, direction
 
 
-def _event_invalidated(last_closed_1h: dict[str, Any], active: dict[str, Any]) -> tuple[bool, float | None, float | None]:
+def _event_invalidated(
+    last_closed_1h: dict[str, Any], active: dict[str, Any],
+    candles_1h: list[Candle] | None = None,
+) -> tuple[bool, float | None, float | None]:
     level = active.get("invalidation_level")
     direction = str(active.get("direction") or "").upper()
     close = last_closed_1h.get("close")
@@ -1350,6 +1365,22 @@ def _event_invalidated(last_closed_1h: dict[str, Any], active: dict[str, Any]) -
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     if close_ms > now_ms + 5_000 or now_ms - close_ms > 75 * 60_000:
         return False, float(level), float(close)
+
+    anchor = active.get("entry_reference_1h_open_time_ms")
+    if isinstance(anchor, int) and candles_1h:
+        # Check every closed 1H candle after the saved entry anchor. Looking only
+        # at the latest candle can miss a level breach during a data/API gap.
+        for candle in candles_1h:
+            if candle.open_time_ms <= anchor:
+                continue
+            if candle.close_time_ms - candle.open_time_ms != 60 * 60_000 - 1:
+                continue
+            if candle.close_time_ms > now_ms + 5_000:
+                continue
+            crossed = candle.close < level if direction == "LONG" else candle.close > level
+            if crossed:
+                return True, float(level), float(candle.close)
+
     crossed = close < level if direction == "LONG" else close > level
     return bool(crossed), float(level), float(close)
 
@@ -1401,10 +1432,12 @@ def _collect_notifications(
     fetched_at: datetime | None = None,
     contract_type: str = "PERPETUAL",
     technical_by_symbol: dict[str, dict[str, Any]] | None = None,
+    candles_1h_by_symbol: dict[str, list[Candle]] | None = None,
 ) -> list[dict[str, Any]]:
     """Deliver new confirmations in a batch; cancellations/reversals as standalone messages."""
     by_symbol = {row.symbol: row for row in rows}
     technical_by_symbol = technical_by_symbol or {}
+    candles_1h_by_symbol = candles_1h_by_symbol or {}
     telegram = TelegramClient(settings.telegram_bot_token, settings.telegram_chat_ids)
     actual_recipients = list(dict.fromkeys(str(item) for item in settings.telegram_chat_ids))
     recipient_to_chat = {
@@ -1473,7 +1506,8 @@ def _collect_notifications(
             # and the old setup's own persisted 1H invalidation level to be broken.
             # This prevents contradictory LONG/SHORT alerts while the old setup
             # is still structurally valid.
-            if all(_event_invalidated(last_closed, active)[0] for active in old_side_actives):
+            symbol_candles = candles_1h_by_symbol.get(symbol.upper()) or candles_1h_by_symbol.get(symbol) or []
+            if all(_event_invalidated(last_closed, active, symbol_candles)[0] for active in old_side_actives):
                 opposite_new.append(candidate)
         if not opposite_new:
             continue
@@ -1527,6 +1561,7 @@ def _collect_notifications(
                             marker.get("entry_reference_1h_open_time_ms")
                             if isinstance(marker.get("entry_reference_1h_open_time_ms"), int) else None
                         ),
+                        **_persisted_signal_entry_metadata(latest_old),
                     )
                 reversed_groups.add((old_group, recipient_key))
             latest_new = store.latest_notification_state(
@@ -1546,7 +1581,12 @@ def _collect_notifications(
                     pair=str((new_result.technical or {}).get("binance_symbol") or symbol),
                     scenario_code=_scenario_code(new_result.scenario), contract_type=contract_type,
                     delivery_status=marker_status,
-                    **_signal_entry_metadata(new_result, settings),
+                    entry_reference=(marker or {}).get("entry_reference"),
+                    entry_reference_time_ms=(marker or {}).get("entry_reference_time_ms"),
+                    entry_reference_1h_open_time_ms=(marker or {}).get("entry_reference_1h_open_time_ms"),
+                    entry_reference_type=(marker or {}).get("entry_reference_type"),
+                    strategy_version=(marker or {}).get("strategy_version"),
+                    **_persisted_signal_entry_metadata(marker or {}),
                 )
             continue
         if len(old_codes) > 1:
@@ -1724,6 +1764,7 @@ def _collect_notifications(
                 entry_reference_1h_open_time_ms=marker.get("entry_reference_1h_open_time_ms"),
                 entry_reference_type=marker.get("entry_reference_type"),
                 strategy_version=marker.get("strategy_version"),
+                **_persisted_signal_entry_metadata(marker),
             )
 
     # Invalidate remaining ACTIVE scenarios by the exact 1H level saved when
@@ -1745,7 +1786,8 @@ def _collect_notifications(
             continue
         close_time = last.get("close_time_ms")
         close_time = close_time if isinstance(close_time, int) else "unknown"
-        invalidated, level, _ = _event_invalidated(last, active)
+        symbol_candles = candles_1h_by_symbol.get(symbol.upper()) or candles_1h_by_symbol.get(symbol) or []
+        invalidated, level, _ = _event_invalidated(last, active, symbol_candles)
         if not invalidated or level is None:
             continue
         cancel_key = f"CANCEL|{active.get('event_key')}|{close_time}"
@@ -2191,6 +2233,7 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
             fetched_at=scrape.fetched_at,
             contract_type=scrape.contract_type,
             technical_by_symbol=technical_by_symbol,
+            candles_1h_by_symbol=candles_1h_by_symbol,
         )
         visible_results = [r for r in results if r.near_candidate or r.status in {"PREPARATION", "WAIT_BOUNCE", "OBSERVATION_AFTER_BOUNCE"}]
         if run_id is not None:

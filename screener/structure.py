@@ -168,6 +168,7 @@ def breakout_and_retest(
     right: int = 2,
     lookback: int = 60,
     retest_lookback: int = 8,
+    retest_max_age_bars: int = 3,
     atr_tolerance: float = 0.25,
     max_extension_atr: float = 2.0,
 ) -> dict[str, Any]:
@@ -200,6 +201,8 @@ def breakout_and_retest(
     tolerance = volatility * max(0.0, float(atr_tolerance))
     last_index = len(candles) - 1
     safe_retest_lookback = max(1, int(retest_lookback))
+    if isinstance(retest_max_age_bars, bool) or not isinstance(retest_max_age_bars, int) or retest_max_age_bars < 1:
+        raise ValueError("retest_max_age_bars must be a positive integer")
     earliest_retest = max(0, last_index - safe_retest_lookback + 1)
 
     def is_breakout_close(close: float, level: float) -> bool:
@@ -274,7 +277,11 @@ def breakout_and_retest(
             elif retest_holds(candle, level):
                 retest_idx = index
 
-        if state == "VALID_RETEST" and retest_idx is not None and retest_idx >= earliest_retest:
+        if (
+            state == "VALID_RETEST" and retest_idx is not None
+            and retest_idx >= earliest_retest
+            and last_index - retest_idx <= retest_max_age_bars
+        ):
             assert breakout_idx is not None
             extension_atr = (
                 (candles[-1].close - level) / volatility
@@ -294,6 +301,7 @@ def breakout_and_retest(
                 "retest_open_time_ms": candles[retest_idx].open_time_ms,
                 "retest_close_time_ms": candles[retest_idx].close_time_ms,
                 "retest_age_bars": max(0, last_index - retest_idx),
+                "retest_max_age_bars": retest_max_age_bars,
                 "last_close": candles[-1].close,
                 "extension_atr": extension_atr,
                 "max_extension_atr": max_extension_atr,
