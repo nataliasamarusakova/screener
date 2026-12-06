@@ -1,0 +1,33 @@
+name: Check Runner IP & Location
+
+on:
+  workflow_dispatch:   # Ручной запуск
+  push:                # Или автоматически при пуше в main
+    branches: [ main ]
+
+jobs:
+  check-ip:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Get public IP and geolocation (ipconfig.io)
+        run: |
+          echo "=== IP & Geolocation (ipconfig.io) ==="
+          curl -s https://ipconfig.io/json | jq .
+
+      - name: Get public IP and geolocation (ipinfo.io)
+        run: |
+          echo "=== IP & Geolocation (ipinfo.io) ==="
+          curl -s https://ipinfo.io/json | jq .
+
+      - name: Show runner environment details
+        run: |
+          echo "=== Runner OS & Architecture ==="
+          echo "OS: ${{ runner.os }}"
+          echo "Arch: ${{ runner.arch }}"
+          echo "=== Kernel & Network ==="
+          uname -a
+          echo "=== Hostname ==="
+          hostname
