@@ -1082,6 +1082,16 @@ def test_unchanged_coinalyze_poll_still_allows_fresh_1h_entry_processing(tmp_pat
     # Unchanged rows are intentionally not committed as another successful poll.
     assert result["poll_state_updated"] is False
 
+    import json
+    observation_files = list((settings.data_dir / "candidate_observations").glob("*.jsonl"))
+    assert len(observation_files) == 1
+    observation = json.loads(observation_files[0].read_text(encoding="utf-8").splitlines()[0])
+    assert observation["row_count"] == len(rows)
+    assert observation["coinalyze_unchanged_vs_last_poll"] is True
+    assert observation["independent_4h_snapshot_due"] is False
+    assert observation["watch_symbol_count"] == len(observation["symbols"])
+    assert observation["scenario_gate_summary"]
+
 
 def test_higher_low_reentry_uses_confirmation_candle_after_cancellation(monkeypatch):
     from datetime import datetime, timezone

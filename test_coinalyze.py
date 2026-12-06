@@ -975,3 +975,137 @@ def test_parse_table_rejects_symbol_delimiter_injection():
     import pytest
     with pytest.raises(CoinalyzeError, match="unsafe event identity"):
         parse_table(html)
+
+
+def test_javascript_pagination_falls_back_to_dom_click_when_overlay_intercepts():
+    from screener.coinalyze import _click_js_pagination_next_with_retry
+
+    class FakeCandidate:
+        def __init__(self, page):
+            self.page = page
+            self.click_calls = 0
+            self.dom_click_calls = 0
+
+        def inner_text(self):
+            return "2"
+
+        def is_visible(self):
+            return True
+
+        def evaluate(self, script):
+            if "node.click()" in script:
+                self.dom_click_calls += 1
+                self.page.symbol = "NEW"
+                return None
+            return False
+
+        def get_attribute(self, _name):
+            return None
+
+        def click(self, timeout=None):
+            self.click_calls += 1
+            raise TimeoutError("pagination overlay intercepted pointer events")
+
+    class FakeLocator:
+        def __init__(self, count=0):
+            self.first = self
+            self._count = count
+
+        def count(self):
+            return self._count
+
+        def locator(self, _selector):
+            return FakeLocator()
+
+    class FakeRows:
+        def __init__(self, page):
+            self.page = page
+            self.first = self
+
+        def get_attribute(self, name):
+            return self.page.symbol if name in {"data-coin", "data-symbol"} else None
+
+    class FakePage:
+        def __init__(self):
+            self.symbol = "OLD"
+            self.button = FakeCandidate(self)
+
+        def locator(self, selector):
+            return FakeRows(self) if selector == "tbody tr" else FakeLocator(count=1)
+
+        def query_selector_all(self, _selector):
+            return [self.button]
+
+        def wait_for_timeout(self, _milliseconds):
+            return None
+
+    page = FakePage()
+    html = '<div class="pagination"><button>2</button></div>'
+
+    assert _click_js_pagination_next_with_retry(
+        page, html, TEST_TABLE_URL, "OLD", attempts=2, retry_backoff_sec=0
+    ) is True
+    assert page.button.click_calls == 1
+    assert page.button.dom_click_calls == 1
+    assert page.symbol == "NEW"
+
+
+def test_javascript_pagination_fails_closed_when_dom_click_does_not_advance():
+    import pytest
+    from screener.coinalyze import IncompleteUniverseError, _click_js_pagination_next_with_retry
+
+    class FakeCandidate:
+        def inner_text(self):
+            return "2"
+
+        def is_visible(self):
+            return True
+
+        def evaluate(self, script):
+            if "node.click()" in script:
+                return None
+            return False
+
+        def get_attribute(self, _name):
+            return None
+
+        def click(self, timeout=None):
+            raise TimeoutError("overlay intercepted pointer events")
+
+    class FakeLocator:
+        first = None
+
+        def __init__(self, count=0):
+            self.first = self
+            self._count = count
+
+        def count(self):
+            return self._count
+
+        def locator(self, _selector):
+            return FakeLocator()
+
+    class FakeRows:
+        first = None
+
+        def __init__(self):
+            self.first = self
+
+        def get_attribute(self, name):
+            return "OLD" if name in {"data-coin", "data-symbol"} else None
+
+    class FakePage:
+        def locator(self, selector):
+            return FakeRows() if selector == "tbody tr" else FakeLocator(count=1)
+
+        def query_selector_all(self, _selector):
+            return [FakeCandidate()]
+
+        def wait_for_timeout(self, _milliseconds):
+            return None
+
+    with pytest.raises(IncompleteUniverseError, match="Не удалось подтвердить переход"):
+        _click_js_pagination_next_with_retry(
+            FakePage(), '<div class="pagination"><button>2</button></div>',
+            TEST_TABLE_URL, "OLD", attempts=2, retry_backoff_sec=0,
+        )

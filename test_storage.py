@@ -967,3 +967,65 @@ def test_snapshot_persists_quality_assessments_for_filtered_rows_without_changin
     assert len(history) == 1
     assert history[0]["oi_usd"] == 12_000_000.0
     assert "quality_assessment" not in history[0]
+
+
+def test_five_minute_candidate_observations_are_separate_from_independent_snapshots(tmp_path):
+    import json
+
+    store = Store(tmp_path / "data")
+    now = datetime.now(timezone.utc)
+    row = _row()
+    store.add_snapshot(now - timedelta(hours=1), "PERPETUAL", [row])
+    store.record_candidate_observation({
+        "fetched_at": now.isoformat(),
+        "contract_type": "PERPETUAL",
+        "row_count": 1,
+        "coinalyze_unchanged_vs_last_poll": False,
+        "independent_4h_snapshot_saved": False,
+        "symbols": [{"symbol": row.symbol, "scenarios": [{
+            "scenario": "LONG A", "status": "NOT_MET",
+            "failed_checks": [["OI 4H growth", "0.1", ">= 1.0"]],
+        }]}],
+    })
+
+    history = store.recent_symbol_history(row.symbol, limit=10, contract_type="PERPETUAL")
+    assert len(history) == 1
+    assert store.snapshot_due(now, interval_hours=4, contract_type="PERPETUAL") is False
+
+    observation_file = next((tmp_path / "data" / "candidate_observations").glob("*.jsonl"))
+    saved = json.loads(observation_file.read_text().splitlines()[0])
+    assert saved["record_type"] == "candidate_observation"
+    assert saved["schema_version"] == 1
+    assert saved["symbols"][0]["scenarios"][0]["failed_checks"][0][0] == "OI 4H growth"
+
+
+def test_candidate_observation_retention_prunes_expired_monthly_records(tmp_path):
+    import json
+
+    store = Store(tmp_path / "data")
+    now = datetime.now(timezone.utc)
+    store.record_candidate_observation({
+        "fetched_at": (now - timedelta(days=40)).isoformat(),
+        "contract_type": "PERPETUAL", "row_count": 0, "symbols": [],
+    })
+    store.record_candidate_observation({
+        "fetched_at": now.isoformat(),
+        "contract_type": "PERPETUAL", "row_count": 0, "symbols": [],
+    })
+
+    deleted = store.prune(candidate_observation_retention_days=30)
+    assert deleted["candidate_observations_deleted"] == 1
+    files = list((tmp_path / "data" / "candidate_observations").glob("*.jsonl"))
+    records = [json.loads(line) for path in files for line in path.read_text().splitlines()]
+    assert len(records) == 1
+    assert records[0]["fetched_at"] == now.isoformat()
+
+
+def test_candidate_observation_rejects_mismatched_row_count(tmp_path):
+    store = Store(tmp_path / "data")
+    with pytest.raises(ValueError, match="watch_symbol_count must match"):
+        store.record_candidate_observation({
+            "fetched_at": datetime.now(timezone.utc),
+            "contract_type": "PERPETUAL", "row_count": 2,
+            "watch_symbol_count": 1, "symbols": [],
+        })

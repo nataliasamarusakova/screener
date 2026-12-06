@@ -306,3 +306,39 @@ def test_merge_monthly_stream_rejects_conflicting_duplicate_identity(tmp_path):
 
     with pytest.raises(ValueError, match="Conflicting outcome records"):
         merge_state(local, target)
+
+
+def test_merge_state_merges_candidate_observations_idempotently_and_rejects_conflicts(tmp_path):
+    remote, local, target = tmp_path / "remote", tmp_path / "local", tmp_path / "target"
+    stamp = "2026-12-06T19:00:00+00:00"
+    remote_record = {
+        "record_type": "candidate_observation", "schema_version": 1,
+        "fetched_at": stamp, "contract_type": "PERPETUAL", "row_count": 1,
+        "symbols": [{"symbol": "BTCUSDT_PERP", "scenarios": []}],
+    }
+    local_record = {
+        "record_type": "candidate_observation", "schema_version": 1,
+        "fetched_at": "2026-12-06T19:05:00+00:00", "contract_type": "PERPETUAL",
+        "row_count": 1, "symbols": [{"symbol": "ETHUSDT_PERP", "scenarios": []}],
+    }
+    _write_jsonl(remote / "candidate_observations" / "2026-12.jsonl", [remote_record])
+    _write_jsonl(local / "candidate_observations" / "2026-12.jsonl", [local_record])
+    target.mkdir()
+    (target / "candidate_observations").mkdir()
+    (target / "candidate_observations" / "2026-12.jsonl").write_bytes(
+        (remote / "candidate_observations" / "2026-12.jsonl").read_bytes()
+    )
+
+    merge_state(local, target)
+    merged_path = target / "candidate_observations" / "2026-12.jsonl"
+    merged = [json.loads(line) for line in merged_path.read_text().splitlines()]
+    assert [item["fetched_at"] for item in merged] == [stamp, local_record["fetched_at"]]
+
+    before = merged_path.read_bytes()
+    merge_state(local, target)
+    assert merged_path.read_bytes() == before
+
+    conflicting = {**remote_record, "row_count": 2}
+    _write_jsonl(local / "candidate_observations" / "2026-12.jsonl", [conflicting])
+    with pytest.raises(ValueError, match="Conflicting candidate observations"):
+        merge_state(local, target)

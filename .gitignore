@@ -5,7 +5,7 @@ __pycache__/
 playwright/.cache/
 
 # Per-invocation diagnostics are local to a runner; durable state includes
-# 4H snapshots, last-poll freshness, and notification lifecycle.
+# 4H strategy snapshots, 5m candidate observations, poll freshness, and lifecycle journals.
 data/runs.jsonl
 
 # Explicitly generated recovery backups from rearm_failed_notification.py
