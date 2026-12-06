@@ -285,7 +285,7 @@ jobs:
           cleanup() { rm -rf "$state_backup"; }
           trap cleanup EXIT
           cp data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl "$state_backup/"
-          for journal in signal_evaluations signal_outcomes; do
+          for journal in signal_evaluations signal_outcomes candidate_observations; do
             mkdir -p "$state_backup/$journal"
             if [[ -d "data/$journal" ]]; then
               cp -a "data/$journal/." "$state_backup/$journal/"
@@ -325,6 +325,7 @@ jobs:
               snapshot_retention_days=30,
               run_retention_days=90,
               notification_retention_days=180,
+              candidate_observation_retention_days=30,
           )
           PY
 
@@ -336,7 +337,7 @@ jobs:
             if [[ -f data/poll_state.json ]]; then
               git add data/poll_state.json
             fi
-            for journal in signal_evaluations signal_outcomes; do
+            for journal in signal_evaluations signal_outcomes candidate_observations; do
               if [[ -d "data/$journal" ]]; then
                 git add "data/$journal/"
               fi
@@ -359,7 +360,7 @@ jobs:
             if [[ "$attempt" -lt 5 ]]; then
               echo "::warning::State push failed; refreshing branch and merging append-only records before retry"
               cp data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl "$state_backup/"
-              for journal in signal_evaluations signal_outcomes; do
+              for journal in signal_evaluations signal_outcomes candidate_observations; do
                 rm -rf "$state_backup/$journal"
                 mkdir -p "$state_backup/$journal"
                 if [[ -d "data/$journal" ]]; then
