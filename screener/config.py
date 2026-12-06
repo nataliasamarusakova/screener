@@ -60,7 +60,6 @@ DEFAULT_P1_CONFIG: dict[str, Any] = {
         "higher_low_min_rise_atr": 0.25,
         "higher_low_max_extension_atr": 2.0,
         "retest_lookback_bars": 8,
-        "retest_max_age_bars": 3,
         "retest_atr_tolerance": 0.25,
         "retest_max_extension_atr": 2.0,
         "weak_rejection_wick_body_ratio": 0.75,
@@ -70,6 +69,9 @@ DEFAULT_P1_CONFIG: dict[str, Any] = {
         "failed_breakout_max_age_bars": 3,
     },
     "scanner": {
+        # Five-minute diagnostics are telemetry only; P1 multi-snapshot rules
+        # continue to consume the independent 4H snapshot journal.
+        "candidate_observation_retention_days": 30,
         "max_chart_candidates": 100,
         "fetch_15m_context": False,
         "market_context_max_candidates": 20,

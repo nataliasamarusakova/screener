@@ -306,6 +306,43 @@ def _merge_monthly_append_only(
         result[month] = "".join(_canonical(item) + "\n" for item in records)
     return result
 
+def _merge_candidate_observations(source_dir: Path, target_dir: Path) -> dict[str, str]:
+    """Merge 5-minute poll telemetry by (contract, fetched_at), failing on conflicts."""
+    filename_pattern = re.compile(r"^\d{4}-\d{2}\.jsonl$")
+    records_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    for folder in (target_dir, source_dir):
+        if not folder.exists():
+            continue
+        for path in sorted(folder.iterdir()):
+            if not path.is_file() or not filename_pattern.fullmatch(path.name):
+                continue
+            for record in _read_jsonl(path, strict_tail=True):
+                if record.get("record_type") != "candidate_observation":
+                    raise ValueError(f"Unexpected record type in candidate observation journal: {path}")
+                stamp = _record_time(record, "fetched_at", str(path))
+                contract = str(record.get("contract_type") or "").upper()
+                if not contract or not isinstance(record.get("symbols"), list):
+                    raise ValueError(f"Invalid candidate observation identity in {path}")
+                key = (contract, stamp.isoformat())
+                previous = records_by_key.get(key)
+                if previous is not None and _canonical(previous) != _canonical(record):
+                    raise ValueError(f"Conflicting candidate observations for identity={key!r}")
+                records_by_key.setdefault(key, record)
+
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for record in records_by_key.values():
+        stamp = _record_time(record, "fetched_at", "candidate_observations")
+        grouped.setdefault(f"{stamp:%Y-%m}.jsonl", []).append(record)
+    result: dict[str, str] = {}
+    for month, records in grouped.items():
+        records.sort(key=lambda item: (
+            _record_time(item, "fetched_at", "candidate_observations"),
+            str(item.get("contract_type") or ""),
+        ))
+        result[month] = "".join(_canonical(item) + "\n" for item in records)
+    return result
+
+
 def merge_state(source_dir: Path, target_dir: Path) -> None:
     source_dir = Path(source_dir)
     target_dir = Path(target_dir)
@@ -337,6 +374,9 @@ def merge_state(source_dir: Path, target_dir: Path) -> None:
         source_dir / "signal_outcomes", target_dir / "signal_outcomes",
         record_type="outcome",
     )
+    candidate_observation_months = _merge_candidate_observations(
+        source_dir / "candidate_observations", target_dir / "candidate_observations",
+    )
 
     _write_atomic(target_dir / "snapshots.jsonl", "".join(_canonical(row) + "\n" for row in manifests))
     _write_atomic(target_dir / "market_rows.jsonl", "".join(_canonical(row) + "\n" for row in market_rows))
@@ -347,6 +387,8 @@ def merge_state(source_dir: Path, target_dir: Path) -> None:
         _write_atomic(target_dir / "signal_evaluations" / month, content)
     for month, content in outcome_months.items():
         _write_atomic(target_dir / "signal_outcomes" / month, content)
+    for month, content in candidate_observation_months.items():
+        _write_atomic(target_dir / "candidate_observations" / month, content)
 
 
 def main() -> None:

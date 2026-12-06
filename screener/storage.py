@@ -40,6 +40,7 @@ class Store:
         self.poll_state_path = self.data_dir / "poll_state.json"
         self.runs_path = self.data_dir / "runs.jsonl"
         self.signal_evaluations_dir = self.data_dir / "signal_evaluations"
+        self.candidate_observations_dir = self.data_dir / "candidate_observations"
         self.signal_outcomes_dir = self.data_dir / "signal_outcomes"
         if create_files:
             for path in self.paths:
@@ -1128,6 +1129,38 @@ class Store:
         self._signal_evaluation_keys.add(key)
         return True
 
+    def record_candidate_observation(self, record: dict[str, Any]) -> Path:
+        """Persist one successful poll's 5-minute candidate/filters observation.
+
+        This journal is deliberately separate from 4H strategy history: repeated
+        five-minute observations of rolling Coinalyze metrics are telemetry, not
+        independent samples for multi-snapshot scenario predicates.
+        """
+        required = ("fetched_at", "contract_type", "row_count", "symbols")
+        missing = [field for field in required if field not in record]
+        if missing:
+            raise ValueError(f"Candidate observation missing required fields: {', '.join(missing)}")
+        normalized = dict(record)
+        normalized["contract_type"] = str(normalized["contract_type"]).upper()
+        if not isinstance(normalized["symbols"], list):
+            raise ValueError("Candidate observation symbols must be a list")
+        normalized["row_count"] = int(normalized["row_count"])
+        watch_count = int(normalized.get("watch_symbol_count", len(normalized["symbols"])))
+        if normalized["row_count"] < 0 or watch_count < 0 or watch_count != len(normalized["symbols"]):
+            raise ValueError("Candidate observation watch_symbol_count must match its detailed symbol count")
+        if watch_count > normalized["row_count"]:
+            raise ValueError("Candidate observation cannot watch more symbols than the universe row_count")
+        normalized["watch_symbol_count"] = watch_count
+        if not normalized["contract_type"]:
+            raise ValueError("Candidate observation contract_type must be non-empty")
+        stamp = self._as_utc_datetime(normalized["fetched_at"])
+        normalized["fetched_at"] = stamp.isoformat()
+        normalized.setdefault("record_type", "candidate_observation")
+        normalized.setdefault("schema_version", 1)
+        path = self._monthly_jsonl_path(self.candidate_observations_dir, stamp)
+        self._append_jsonl(path, normalized)
+        return path
+
     def record_signal_outcome(self, record: dict[str, Any]) -> bool:
         """Append an outcome event once per signal/event/horizon/model/1H candle."""
         required = (
@@ -1269,6 +1302,7 @@ class Store:
         notification_retention_days: int = 180,
         signal_evaluation_retention_days: int = 180,
         signal_outcome_retention_days: int = 365,
+        candidate_observation_retention_days: int = 30,
     ) -> dict[str, int]:
         """Compact expired JSONL history without changing retained observations."""
         now = datetime.now(timezone.utc)
@@ -1427,6 +1461,10 @@ class Store:
             cutoff=now - timedelta(days=max(1, signal_outcome_retention_days)),
             preserve_signal_ids=active_signal_ids,
         )
+        deleted_candidate_observations = self._prune_monthly_records(
+            self.candidate_observations_dir, timestamp_field="fetched_at",
+            cutoff=now - timedelta(days=max(1, candidate_observation_retention_days)),
+        )
         self._signal_evaluation_keys = None
         self._signal_outcome_keys = None
         self._signal_outcomes_cache = None
@@ -1437,6 +1475,7 @@ class Store:
             "notifications_deleted": deleted_notifications,
             "signal_evaluations_deleted": deleted_evaluations,
             "signal_outcomes_deleted": deleted_outcomes,
+            "candidate_observations_deleted": deleted_candidate_observations,
         }
 
     def _prune_monthly_records(

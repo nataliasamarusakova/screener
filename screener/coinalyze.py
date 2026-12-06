@@ -851,6 +851,80 @@ def _wait_for_table_transition(
     return False
 
 
+def _click_js_pagination_next_with_retry(
+    page: Any,
+    html: str,
+    current_url: str,
+    previous_symbol: str | None,
+    *,
+    attempts: int = 3,
+    retry_backoff_sec: float = 1.0,
+) -> bool:
+    """Advance JS pagination safely, verifying that the market table actually changed.
+
+    Coinalyze sometimes places a pagination overlay over the clickable control.
+    A normal Playwright click then times out even though the control remains
+    attached and enabled. In that case use the DOM click fallback, but accept it
+    only when the first market row changes. Never return a possibly stale page.
+    """
+    attempts = max(1, min(5, int(attempts)))
+    retry_backoff_sec = max(0.0, min(10.0, float(retry_backoff_sec)))
+    last_error: Exception | None = None
+
+    for attempt in range(1, attempts + 1):
+        button = _find_js_pagination_next_button(page, html, current_url)
+        if button is None:
+            if _wait_for_table_transition(page, previous_symbol, attempts=1, interval_ms=100):
+                return True
+            raise IncompleteUniverseError(
+                "Coinalyze next-page control disappeared before a table transition was confirmed."
+            )
+
+        try:
+            button.click(timeout=5_000)
+        except Exception as exc:
+            if not _is_retryable_browser_exception(exc):
+                raise
+            last_error = exc
+            # A click can time out after the page handler has already fired. Check
+            # for a completed transition before attempting a second click, which
+            # could otherwise skip a page.
+            if _wait_for_table_transition(page, previous_symbol, attempts=1, interval_ms=100):
+                return True
+            log.warning(
+                "Coinalyze JS pagination click attempt %d/%d failed (%s); "
+                "trying guarded DOM click",
+                attempt, attempts, type(exc).__name__,
+            )
+            try:
+                # DOM click bypasses an overlapping decorative/container layer.
+                # The subsequent table-transition check is the safety condition.
+                button.evaluate("node => { if (!node.isConnected) throw new Error('detached pagination control'); node.click(); }")
+            except Exception as fallback_exc:
+                if not _is_retryable_browser_exception(fallback_exc) and not isinstance(fallback_exc, RuntimeError):
+                    raise
+                last_error = fallback_exc
+
+        if _wait_for_table_transition(page, previous_symbol, attempts=10, interval_ms=500):
+            return True
+
+        last_error = last_error or TimeoutError(
+            "Coinalyze pagination control did not change the first market row"
+        )
+        if attempt < attempts and retry_backoff_sec:
+            delay = retry_backoff_sec * attempt
+            log.warning(
+                "Coinalyze JS pagination did not advance on attempt %d/%d; retrying in %.1fs",
+                attempt, attempts, delay,
+            )
+            time.sleep(delay)
+
+    raise IncompleteUniverseError(
+        "Не удалось подтвердить переход Coinalyze на следующую страницу "
+        f"после {attempts} попыток: {last_error}"
+    ) from last_error
+
+
 def _pagination_next_is_disabled(next_button: Any) -> bool:
     """Treat hidden/disabled Bootstrap parent controls as an unavailable Next link."""
     try:
@@ -1000,12 +1074,10 @@ def fetch_table(
                     break
                 first_row = page.locator("tbody tr").first
                 before = first_row.get_attribute("data-coin") or first_row.get_attribute("data-symbol")
-                next_button.click()
-                if not _wait_for_table_transition(page, before, attempts=10, interval_ms=500):
-                    raise IncompleteUniverseError(
-                        f"Переход на страницу {len(html_pages) + 1} не подтвердил смену таблицы "
-                        "после ожидания обновления строк."
-                    )
+                _click_js_pagination_next_with_retry(
+                    page, current_html, current_url, before,
+                    attempts=page_attempts, retry_backoff_sec=retry_backoff_sec,
+                )
                 current_html = page.content()
                 current_url = str(getattr(page, "url", current_url) or current_url)
                 html_pages.append(current_html)

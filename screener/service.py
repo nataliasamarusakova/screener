@@ -99,7 +99,6 @@ def _technical_for_symbol(
     right = int(structure_cfg.get("swing_right_bars", 2))
     lookback = int(structure_cfg.get("pivot_lookback_bars", 60))
     retest_lookback = int(structure_cfg.get("retest_lookback_bars", 8))
-    retest_max_age = int(structure_cfg.get("retest_max_age_bars", 3))
     atr_tolerance = float(structure_cfg.get("retest_atr_tolerance", 0.25))
     retest_max_extension_atr = float(structure_cfg.get("retest_max_extension_atr", 2.0))
 
@@ -140,14 +139,12 @@ def _technical_for_symbol(
         )
         result["trend_retest_long"] = breakout_and_retest(
             candles1h, "LONG", left=left, right=right, lookback=lookback,
-            retest_lookback=retest_lookback, retest_max_age_bars=retest_max_age,
-            atr_tolerance=atr_tolerance,
+            retest_lookback=retest_lookback, atr_tolerance=atr_tolerance,
             max_extension_atr=retest_max_extension_atr,
         )
         result["trend_retest_short"] = breakout_and_retest(
             candles1h, "SHORT", left=left, right=right, lookback=lookback,
-            retest_lookback=retest_lookback, retest_max_age_bars=retest_max_age,
-            atr_tolerance=atr_tolerance,
+            retest_lookback=retest_lookback, atr_tolerance=atr_tolerance,
             max_extension_atr=retest_max_extension_atr,
         )
         short_retest = result["trend_retest_short"]
@@ -1915,7 +1912,12 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
     store = Store(settings.data_dir, create_files=not use_dry_run)
     run_id = None
     if not use_dry_run:
-        pruned = store.prune(snapshot_retention_days=30, run_retention_days=90, notification_retention_days=180)
+        pruned = store.prune(
+            snapshot_retention_days=30, run_retention_days=90, notification_retention_days=180,
+            candidate_observation_retention_days=int(
+                getattr(settings, "p1", {}).get("scanner", {}).get("candidate_observation_retention_days", 30)
+            ),
+        )
         if any(pruned.values()):
             log.info("Persistent state pruned: %s", pruned)
         run_id = store.start_run()
@@ -2069,6 +2071,85 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
                 # Preserve both global diagnostics (order book/context) and scenario-specific predicates.
                 scenario_result.technical = {**technical, **scenario_result.technical}
             results.extend(scenario_results)
+
+        if not use_dry_run:
+            # Five-minute telemetry is candidate-focused, not a second full
+            # universe history. Aggregate every scenario gate across the full
+            # universe, then retain detailed rows only when a scenario is no
+            # more than two checks away from passing (including quality blocks).
+            max_failed_checks_for_watch = 2
+            scenario_gate_summary: dict[str, dict[str, Any]] = {}
+            watch_scenarios_by_symbol: dict[str, list[dict[str, Any]]] = {}
+            for item in results:
+                code = _scenario_code(item.scenario)
+                summary = scenario_gate_summary.setdefault(code, {
+                    "status_counts": {}, "checks": {},
+                })
+                status_counts = summary["status_counts"]
+                status_counts[item.status] = status_counts.get(item.status, 0) + 1
+                for check in item.checks:
+                    check_summary = summary["checks"].setdefault(check.name, {
+                        "passed": 0, "failed": 0, "unknown": 0,
+                    })
+                    outcome = "unknown" if check.passed is None else ("passed" if check.passed else "failed")
+                    check_summary[outcome] += 1
+
+                if item.total_count <= 0 or item.passed_count < item.total_count - max_failed_checks_for_watch:
+                    continue
+                watch_scenarios_by_symbol.setdefault(item.symbol.upper(), []).append({
+                    "scenario": code,
+                    "direction": item.direction,
+                    "status": item.status,
+                    "reason_code": item.reason_code,
+                    "diagnostic_status": item.diagnostic_status,
+                    "passed": item.passed_count,
+                    "total": item.total_count,
+                    "unknown": item.unknown_count,
+                    "near_candidate": item.near_candidate,
+                    "failed_checks": [
+                        [check.get("name"), check.get("actual"), check.get("rule")]
+                        for check in item.failed_checks
+                    ],
+                    "unknown_checks": [
+                        [check.get("name"), check.get("actual"), check.get("rule")]
+                        for check in item.unknown_checks
+                    ],
+                    "reason": str(item.reason or "")[:400],
+                })
+
+            observation_symbols: list[dict[str, Any]] = []
+            for item in enriched:
+                watch_scenarios = watch_scenarios_by_symbol.get(item.market.symbol.upper())
+                if not watch_scenarios:
+                    continue
+                market_record = item.market.to_dict()
+                market_record.pop("raw", None)
+                observation_symbols.append({
+                    "symbol": item.market.symbol,
+                    "market": market_record,
+                    "derived": {
+                        "f_adj": item.f_adj, "s_adj": item.s_adj,
+                        "f_rank_desc": item.f_rank_desc, "s_rank_desc": item.s_rank_desc,
+                        "f_strong_buy": item.f_strong_buy, "f_strong_sell": item.f_strong_sell,
+                        "s_strong_buy": item.s_strong_buy, "s_strong_sell": item.s_strong_sell,
+                        "quality_flags": list(item.quality_flags),
+                        "diagnostic_notes": list(item.diagnostic_notes),
+                    },
+                    "scenarios": watch_scenarios,
+                })
+            store.record_candidate_observation({
+                "fetched_at": scrape.fetched_at,
+                "contract_type": scrape.contract_type,
+                "row_count": len(scrape.rows),
+                "watch_symbol_count": len(observation_symbols),
+                "watch_threshold_max_failed_checks": max_failed_checks_for_watch,
+                "coinalyze_unchanged_vs_last_poll": bool(unchanged),
+                "independent_4h_snapshot_due": bool(snapshot_pending),
+                "snapshot_interval_hours": snapshot_interval_hours,
+                "stats": stats.to_dict(),
+                "scenario_gate_summary": scenario_gate_summary,
+                "symbols": observation_symbols,
+            })
 
         if snapshot_pending:
             quality_assessments = {
