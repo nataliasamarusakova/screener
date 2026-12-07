@@ -168,6 +168,7 @@ def breakout_and_retest(
     right: int = 2,
     lookback: int = 60,
     retest_lookback: int = 8,
+    retest_max_age_bars: int = 3,
     atr_tolerance: float = 0.25,
     max_extension_atr: float = 2.0,
 ) -> dict[str, Any]:
@@ -195,12 +196,15 @@ def breakout_and_retest(
             "invalidation_rule": "LONG: 1H close below level" if side == "LONG" else "SHORT: 1H close above level",
         }
 
+    if isinstance(retest_max_age_bars, bool) or not isinstance(retest_max_age_bars, int) or retest_max_age_bars < 0:
+        return {"confirmed": False, "reason": "Invalid retest_max_age_bars setting; expected a non-negative integer"}
     if not math.isfinite(float(max_extension_atr)) or max_extension_atr <= 0:
         return {"confirmed": False, "reason": "Invalid maximum retest extension ATR setting"}
     tolerance = volatility * max(0.0, float(atr_tolerance))
     last_index = len(candles) - 1
     safe_retest_lookback = max(1, int(retest_lookback))
     earliest_retest = max(0, last_index - safe_retest_lookback + 1)
+    stale_retest_result: dict[str, Any] | None = None
 
     def is_breakout_close(close: float, level: float) -> bool:
         return close > level if side == "LONG" else close < level
@@ -282,9 +286,8 @@ def breakout_and_retest(
             )
             if extension_atr < 0 or extension_atr > max_extension_atr:
                 continue
-            return {
-                "confirmed": True,
-                "reason": "Closed 1H breakout and directionally valid retest remain fresh and within the ATR extension limit",
+            retest_age = max(0, last_index - retest_idx)
+            result_details = {
                 "side": side,
                 "level": level,
                 "pivot_open_time_ms": candles[pivot_idx].open_time_ms,
@@ -293,11 +296,33 @@ def breakout_and_retest(
                 "breakout_open_time_ms": candles[breakout_idx].open_time_ms,
                 "retest_open_time_ms": candles[retest_idx].open_time_ms,
                 "retest_close_time_ms": candles[retest_idx].close_time_ms,
-                "retest_age_bars": max(0, last_index - retest_idx),
+                "retest_age_bars": retest_age,
+                "retest_max_age_bars": retest_max_age_bars,
                 "last_close": candles[-1].close,
                 "extension_atr": extension_atr,
                 "max_extension_atr": max_extension_atr,
             }
+            if retest_age > retest_max_age_bars:
+                # Continue looking at older pivots: one of them may have a more
+                # recent valid retest. Keep the best stale candidate for diagnostics.
+                if stale_retest_result is None:
+                    stale_retest_result = {
+                        "confirmed": False,
+                        "reason": (
+                            f"Retest too old: {retest_age} closed 1H bars; "
+                            f"maximum is {retest_max_age_bars}"
+                        ),
+                        **result_details,
+                    }
+                continue
+            return {
+                "confirmed": True,
+                "reason": "Closed 1H breakout and directionally valid retest remain within the configured age and ATR extension limits",
+                **result_details,
+            }
+
+    if stale_retest_result is not None:
+        return stale_retest_result
 
     return {
         "confirmed": False,

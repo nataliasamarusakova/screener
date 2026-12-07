@@ -29,7 +29,7 @@ DEFAULT_P1_CONFIG: dict[str, Any] = {
         "ls_short_extreme": 0.9,
         "quality_vol_mktcap_max": 2.0,
         "quality_oi_vol_min": 0.1,
-        "quality_oi_min_usd": 40_000_000.0,
+        "quality_oi_min_usd": 30_000_000.0,
         # Initial guardrails, not statistically calibrated thresholds. Require
         # either meaningful USD size or a material share of open interest.
         "liquidation_min_side_usd": 500_000.0,
@@ -60,6 +60,9 @@ DEFAULT_P1_CONFIG: dict[str, Any] = {
         "higher_low_min_rise_atr": 0.25,
         "higher_low_max_extension_atr": 2.0,
         "retest_lookback_bars": 8,
+        # A confirmed retest expires after three subsequent closed 1H bars.
+        # This is intentionally separate from the 8-bar breakout/retest window.
+        "retest_max_age_bars": 3,
         "retest_atr_tolerance": 0.25,
         "retest_max_extension_atr": 2.0,
         "weak_rejection_wick_body_ratio": 0.75,

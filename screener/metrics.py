@@ -125,8 +125,9 @@ def analyze_universe(rows: list[MarketRow], p1: dict[str, Any]) -> tuple[list[En
             flags.append(f"OI/VOL24H={oi_vol:.3f}<0.1")
         if row.oi_usd is None:
             quality_inputs_missing = True
-        elif row.oi_usd < float(thresholds.get("quality_oi_min_usd", 40_000_000.0)):
-            flags.append(f"OI=${row.oi_usd:,.0f}<40m")
+        elif row.oi_usd < float(thresholds.get("quality_oi_min_usd", 30_000_000.0)):
+            minimum_oi_usd = float(thresholds.get("quality_oi_min_usd", 30_000_000.0))
+            flags.append(f"OI=${row.oi_usd:,.0f}<{minimum_oi_usd / 1_000_000:g}m")
         if quality_inputs_missing:
             flags.append("QUALITY_DATA_INCOMPLETE")
         quality_by_row[id(row)] = (oi_vol, vol_mc, oi_mc, flags, notes)

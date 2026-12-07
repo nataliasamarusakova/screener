@@ -1,6 +1,5 @@
 """Coinalyze perpetual-market screener and Telegram observer."""
 
-# Clean P3 build: diagnostic and side-specific shadow-fee accounting; live scenario
-# predicates and Telegram delivery rules remain unchanged.
-# Persisted research state starts empty; no previous journal migration is performed.
-__version__ = "1.1.3"
+# v1.1.4: retest freshness is enforced independently from the breakout/retest
+# lookback window. The production quality OI floor is $30m.
+__version__ = "1.1.4"

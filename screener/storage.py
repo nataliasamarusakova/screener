@@ -213,9 +213,28 @@ class Store:
 
     @classmethod
     def _daily_jsonl_path(cls, directory: Path, timestamp: Any) -> Path:
-        """Return the UTC-day partition for a candidate observation."""
+        """Return a UTC-day partition for candidate-observation telemetry."""
         stamp = cls._as_utc_datetime(timestamp)
         return directory / f"{stamp:%Y-%m-%d}.jsonl"
+
+    @staticmethod
+    def _daily_files(directory: Path) -> list[Path]:
+        """List candidate-observation daily files and reject every other JSONL name."""
+        if not directory.exists():
+            return []
+        files = sorted(path for path in directory.iterdir() if path.is_file() and path.suffix == ".jsonl")
+        invalid = [path.name for path in files if not re.fullmatch(r"\d{4}-\d{2}-\d{2}\.jsonl", path.name)]
+        if invalid:
+            raise ValueError(
+                "candidate_observations accepts only UTC daily YYYY-MM-DD.jsonl files; "
+                f"unexpected file(s): {', '.join(invalid)}"
+            )
+        for path in files:
+            try:
+                datetime.strptime(path.stem, "%Y-%m-%d")
+            except ValueError as exc:
+                raise ValueError(f"Invalid candidate-observation daily filename: {path.name}") from exc
+        return files
 
     @staticmethod
     def _monthly_files(directory: Path) -> list[Path]:
@@ -232,30 +251,6 @@ class Store:
         for path in cls._monthly_files(directory):
             records.extend(cls._read_jsonl_strict(path))
         return records
-
-    @staticmethod
-    def _daily_files(directory: Path) -> list[Path]:
-        """List daily partitions and fail closed on any non-daily JSONL file.
-
-        Candidate observations intentionally have no monthly compatibility or
-        migration path. An unexpected JSONL filename is a stale/invalid state
-        that must be dealt with explicitly rather than silently imported.
-        """
-        if not directory.exists():
-            return []
-        files = sorted(path for path in directory.iterdir() if path.is_file() and path.suffix == ".jsonl")
-        invalid = [path.name for path in files if not re.fullmatch(r"\d{4}-\d{2}-\d{2}\.jsonl", path.name)]
-        if invalid:
-            raise ValueError(
-                "Candidate observation journal accepts only UTC daily YYYY-MM-DD.jsonl files; "
-                f"unexpected file(s): {', '.join(invalid)}"
-            )
-        for path in files:
-            try:
-                datetime.strptime(path.stem, "%Y-%m-%d")
-            except ValueError as exc:
-                raise ValueError(f"Invalid daily candidate observation filename: {path}") from exc
-        return files
 
     @staticmethod
     def _signal_evaluation_key(record: dict[str, Any]) -> tuple[Any, ...]:
@@ -1187,6 +1182,8 @@ class Store:
         normalized["fetched_at"] = stamp.isoformat()
         normalized.setdefault("record_type", "candidate_observation")
         normalized.setdefault("schema_version", 1)
+        # Enforce the no-legacy rule on the write path as well as retention/merge.
+        self._daily_files(self.candidate_observations_dir)
         path = self._daily_jsonl_path(self.candidate_observations_dir, stamp)
         self._append_jsonl(path, normalized)
         return path
@@ -1508,11 +1505,10 @@ class Store:
             "candidate_observations_deleted": deleted_candidate_observations,
         }
 
-
     def _prune_daily_records(
         self, directory: Path, *, timestamp_field: str, cutoff: datetime,
     ) -> int:
-        """Prune daily candidate-observation partitions without legacy imports."""
+        """Prune daily candidate-observation records; reject non-daily state."""
         deleted = 0
         for path in self._daily_files(directory):
             records = self._read_jsonl_strict(path)
@@ -1521,13 +1517,13 @@ class Store:
                 try:
                     stamp = self._as_utc_datetime(item.get(timestamp_field))
                 except (TypeError, ValueError, OverflowError):
-                    # Keep malformed observations for explicit investigation.
+                    # Preserve malformed telemetry for explicit investigation.
                     kept.append(item)
                     continue
                 if stamp.strftime("%Y-%m-%d") != path.stem:
                     raise ValueError(
-                        f"Candidate observation timestamp does not match UTC partition: "
-                        f"{path.name} contains fetched_at={stamp.isoformat()}"
+                        f"Candidate observation timestamp does not match UTC file date: "
+                        f"{path.name} contains {stamp.isoformat()}"
                     )
                 if stamp >= cutoff:
                     kept.append(item)

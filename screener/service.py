@@ -99,6 +99,7 @@ def _technical_for_symbol(
     right = int(structure_cfg.get("swing_right_bars", 2))
     lookback = int(structure_cfg.get("pivot_lookback_bars", 60))
     retest_lookback = int(structure_cfg.get("retest_lookback_bars", 8))
+    retest_max_age_bars = int(structure_cfg.get("retest_max_age_bars", 3))
     atr_tolerance = float(structure_cfg.get("retest_atr_tolerance", 0.25))
     retest_max_extension_atr = float(structure_cfg.get("retest_max_extension_atr", 2.0))
 
@@ -139,13 +140,13 @@ def _technical_for_symbol(
         )
         result["trend_retest_long"] = breakout_and_retest(
             candles1h, "LONG", left=left, right=right, lookback=lookback,
-            retest_lookback=retest_lookback, atr_tolerance=atr_tolerance,
-            max_extension_atr=retest_max_extension_atr,
+            retest_lookback=retest_lookback, retest_max_age_bars=retest_max_age_bars,
+            atr_tolerance=atr_tolerance, max_extension_atr=retest_max_extension_atr,
         )
         result["trend_retest_short"] = breakout_and_retest(
             candles1h, "SHORT", left=left, right=right, lookback=lookback,
-            retest_lookback=retest_lookback, atr_tolerance=atr_tolerance,
-            max_extension_atr=retest_max_extension_atr,
+            retest_lookback=retest_lookback, retest_max_age_bars=retest_max_age_bars,
+            atr_tolerance=atr_tolerance, max_extension_atr=retest_max_extension_atr,
         )
         short_retest = result["trend_retest_short"]
         short_reference_level = (

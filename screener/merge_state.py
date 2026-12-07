@@ -307,7 +307,7 @@ def _merge_monthly_append_only(
     return result
 
 def _merge_candidate_observations(source_dir: Path, target_dir: Path) -> dict[str, str]:
-    """Merge 5-minute telemetry into UTC daily files; reject all non-daily state."""
+    """Merge candidate telemetry into UTC daily files; reject all non-daily journals."""
     filename_pattern = re.compile(r"^\d{4}-\d{2}-\d{2}\.jsonl$")
     records_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     for folder in (target_dir, source_dir):
@@ -318,13 +318,13 @@ def _merge_candidate_observations(source_dir: Path, target_dir: Path) -> dict[st
                 continue
             if not filename_pattern.fullmatch(path.name):
                 raise ValueError(
-                    "Candidate observation journal accepts only UTC daily "
-                    f"YYYY-MM-DD.jsonl files; unexpected file: {path}"
+                    "candidate_observations accepts only UTC daily YYYY-MM-DD.jsonl files; "
+                    f"unexpected file: {path}"
                 )
             try:
                 datetime.strptime(path.stem, "%Y-%m-%d")
             except ValueError as exc:
-                raise ValueError(f"Invalid daily candidate observation filename: {path}") from exc
+                raise ValueError(f"Invalid candidate-observation daily filename: {path}") from exc
             for record in _read_jsonl(path, strict_tail=True):
                 if record.get("record_type") != "candidate_observation":
                     raise ValueError(f"Unexpected record type in candidate observation journal: {path}")
@@ -332,10 +332,9 @@ def _merge_candidate_observations(source_dir: Path, target_dir: Path) -> dict[st
                 contract = str(record.get("contract_type") or "").upper()
                 if not contract or not isinstance(record.get("symbols"), list):
                     raise ValueError(f"Invalid candidate observation identity in {path}")
-                expected_name = f"{stamp:%Y-%m-%d}.jsonl"
-                if path.name != expected_name:
+                if path.name != f"{stamp:%Y-%m-%d}.jsonl":
                     raise ValueError(
-                        f"Candidate observation timestamp does not match UTC partition: "
+                        f"Candidate observation timestamp does not match UTC file date: "
                         f"{path.name} contains fetched_at={stamp.isoformat()}"
                     )
                 key = (contract, stamp.isoformat())
