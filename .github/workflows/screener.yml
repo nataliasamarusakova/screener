@@ -348,11 +348,17 @@ jobs:
             if [[ -f data/poll_state.json ]]; then
               git add data/poll_state.json
             fi
-            for journal in signal_evaluations signal_outcomes candidate_observations; do
+            for journal in signal_evaluations signal_outcomes; do
               if [[ -d "data/$journal" ]]; then
                 git add "data/$journal/"
               fi
             done
+            if [[ -d data/candidate_observations ]]; then
+              for journal in data/candidate_observations/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].jsonl; do
+                [[ -f "$journal" ]] || continue
+                git add "$journal"
+              done
+            fi
             if git diff --cached --quiet; then
               echo "Scanner state is already present on ${GITHUB_REF}; nothing to commit"
               pushed=true
