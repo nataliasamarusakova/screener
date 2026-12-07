@@ -1000,21 +1000,6 @@ def test_five_minute_candidate_observations_are_separate_from_independent_snapsh
     assert saved["symbols"][0]["scenarios"][0]["failed_checks"][0][0] == "OI 4H growth"
 
 
-
-def test_candidate_observation_uses_utc_day_not_local_timestamp_date(tmp_path):
-    import json
-
-    store = Store(tmp_path / "data")
-    store.record_candidate_observation({
-        "fetched_at": "2026-12-07T00:30:00+02:00",
-        "contract_type": "PERPETUAL", "row_count": 0, "symbols": [],
-    })
-
-    files = list((tmp_path / "data" / "candidate_observations").glob("*.jsonl"))
-    assert [path.name for path in files] == ["2026-12-06.jsonl"]
-    saved = json.loads(files[0].read_text().splitlines()[0])
-    assert saved["fetched_at"] == "2026-12-06T22:30:00+00:00"
-
 def test_candidate_observation_retention_prunes_expired_daily_records(tmp_path):
     import json
 
@@ -1038,15 +1023,34 @@ def test_candidate_observation_retention_prunes_expired_daily_records(tmp_path):
     assert records[0]["fetched_at"] == now.isoformat()
 
 
+def test_candidate_observation_uses_utc_date_for_daily_partition(tmp_path):
+    import json
 
-def test_candidate_observation_storage_rejects_monthly_legacy_partition(tmp_path):
     store = Store(tmp_path / "data")
-    legacy_dir = tmp_path / "data" / "candidate_observations"
-    legacy_dir.mkdir(parents=True)
-    (legacy_dir / "2026-12.jsonl").write_text("{}\n")
+    store.record_candidate_observation({
+        "fetched_at": "2026-12-07T00:30:00+02:00",
+        "contract_type": "PERPETUAL", "row_count": 0, "symbols": [],
+    })
+    files = list((tmp_path / "data" / "candidate_observations").glob("*.jsonl"))
+    assert [path.name for path in files] == ["2026-12-06.jsonl"]
+    saved = json.loads(files[0].read_text().splitlines()[0])
+    assert saved["fetched_at"] == "2026-12-06T22:30:00+00:00"
+
+
+def test_candidate_observation_storage_rejects_monthly_file(tmp_path):
+    store = Store(tmp_path / "data")
+    directory = tmp_path / "data" / "candidate_observations"
+    directory.mkdir(parents=True)
+    (directory / "2026-12.jsonl").write_text("{}\n")
 
     with pytest.raises(ValueError, match="only UTC daily YYYY-MM-DD.jsonl"):
+        store.record_candidate_observation({
+            "fetched_at": datetime.now(timezone.utc),
+            "contract_type": "PERPETUAL", "row_count": 0, "symbols": [],
+        })
+    with pytest.raises(ValueError, match="only UTC daily YYYY-MM-DD.jsonl"):
         store.prune(candidate_observation_retention_days=30)
+
 
 def test_candidate_observation_rejects_mismatched_row_count(tmp_path):
     store = Store(tmp_path / "data")

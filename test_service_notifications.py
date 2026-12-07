@@ -1085,6 +1085,7 @@ def test_unchanged_coinalyze_poll_still_allows_fresh_1h_entry_processing(tmp_pat
     import json
     observation_files = list((settings.data_dir / "candidate_observations").glob("*.jsonl"))
     assert len(observation_files) == 1
+    assert observation_files[0].name == f"{fetched_at:%Y-%m-%d}.jsonl"
     observation = json.loads(observation_files[0].read_text(encoding="utf-8").splitlines()[0])
     assert observation["row_count"] == len(rows)
     assert observation["coinalyze_unchanged_vs_last_poll"] is True
@@ -2047,3 +2048,55 @@ def test_event_invalidation_checks_intermediate_closed_hourly_candles(tmp_path):
     assert invalidated is True
     assert level == 99.0
     assert breach_close == 98.0
+
+
+def test_technical_for_symbol_passes_retest_max_age_to_long_and_short(monkeypatch):
+    from types import SimpleNamespace
+    import screener.service as service
+    from screener.models import Candle
+
+    seen = []
+    fake_candles = [
+        Candle(i * 3_600_000, i * 3_600_000 + 3_599_999, 100, 101, 99, 100, 1, 100, 10)
+        for i in range(30)
+    ]
+
+    class FakeBinance:
+        def resolve_symbol(self, _symbol):
+            return "BTCUSDT"
+
+        def fetch_candles(self, _symbol, interval, _limit):
+            return fake_candles
+
+    monkeypatch.setattr(service, "_context_4h", lambda *_args, **_kwargs: {"trend": "test"})
+    monkeypatch.setattr(service, "higher_low", lambda *_args, **_kwargs: {"confirmed": False})
+    monkeypatch.setattr(service, "breakout_and_retest", lambda _candles, side, **kwargs: seen.append((side, kwargs)) or {"confirmed": False})
+    monkeypatch.setattr(service, "bearish_structure_break", lambda *_args, **_kwargs: {"confirmed": False})
+    monkeypatch.setattr(service, "weak_bounce_rejection", lambda *_args, **_kwargs: {"confirmed": False})
+    monkeypatch.setattr(service, "failed_breakout_rejection", lambda *_args, **_kwargs: {"confirmed": False})
+    monkeypatch.setattr(service, "rising_1h", lambda *_args, **_kwargs: False)
+
+    settings = SimpleNamespace(
+        p1={"structure": {
+            "swing_left_bars": 2, "swing_right_bars": 2,
+            "pivot_lookback_bars": 60, "retest_lookback_bars": 8,
+            "retest_max_age_bars": 3, "retest_atr_tolerance": 0.25,
+            "retest_max_extension_atr": 2.0,
+            "higher_low_max_age_bars": 24, "higher_low_min_rise_atr": 0.25,
+            "higher_low_max_extension_atr": 2.0,
+            "weak_rejection_wick_body_ratio": 0.75,
+            "weak_rejection_atr_tolerance": 0.5,
+            "failed_breakout_max_age_bars": 3,
+        }, "scanner": {"fetch_15m_context": False}},
+        binance_kline_limit=100,
+        binance_fetch_orderbook=False,
+        maker_fee_bps=2.0, taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        shadow_notional_usd=1_000.0,
+    )
+
+    service._technical_for_symbol(FakeBinance(), "BTCUSDT_PERP.A", settings)
+
+    assert [side for side, _ in seen] == ["LONG", "SHORT"]
+    assert all(call["retest_lookback"] == 8 for _, call in seen)
+    assert all(call["retest_max_age_bars"] == 3 for _, call in seen)

@@ -553,3 +553,89 @@ def test_breakout_retest_accepts_a_fresh_bullish_reaction_within_extension_limit
     assert result["retest_close_time_ms"] == values[4].close_time_ms
     assert result["retest_age_bars"] == len(values) - 1 - 4
     assert result["extension_atr"] == 1.0
+
+
+def test_breakout_retest_is_rejected_after_four_bars_even_when_lookback_is_eight(monkeypatch):
+    import screener.structure as structure
+
+    values = [candle(i, 104, 101, 103) for i in range(10)]
+    values[2] = candle(2, 100, 98, 99)       # confirmed pivot level 100 (mocked)
+    values[3] = candle(3, 103, 100.8, 102)   # breakout
+    values[4] = candle(4, 104, 102, 103)     # no retest
+    values[5] = candle(5, 101, 99.5, 100.5) # valid retest, close above level
+    for i in range(6, 10):
+        values[i] = candle(i, 104, 101, 103) # stays above level, no renewed touch
+
+    monkeypatch.setattr(structure, "confirmed_pivots", lambda *_args, **_kwargs: ([(2, 100.0)], []))
+    monkeypatch.setattr(structure, "atr", lambda *_args, **_kwargs: 2.0)
+
+    result = structure.breakout_and_retest(
+        values, "LONG", left=1, right=1, lookback=30,
+        retest_lookback=8, retest_max_age_bars=3,
+    )
+
+    assert result["confirmed"] is False
+    assert result["retest_age_bars"] == 4
+    assert result["retest_max_age_bars"] == 3
+    assert "too old" in result["reason"].lower()
+
+
+def test_breakout_retest_age_three_is_still_valid(monkeypatch):
+    import screener.structure as structure
+
+    values = [candle(i, 104, 101, 103) for i in range(9)]
+    values[2] = candle(2, 100, 98, 99)
+    values[3] = candle(3, 103, 100.8, 102)
+    values[4] = candle(4, 104, 102, 103)
+    values[5] = candle(5, 101, 99.5, 100.5)
+    for i in range(6, 9):
+        values[i] = candle(i, 104, 101, 103)
+
+    monkeypatch.setattr(structure, "confirmed_pivots", lambda *_args, **_kwargs: ([(2, 100.0)], []))
+    monkeypatch.setattr(structure, "atr", lambda *_args, **_kwargs: 2.0)
+
+    result = structure.breakout_and_retest(
+        values, "LONG", left=1, right=1, lookback=30,
+        retest_lookback=8, retest_max_age_bars=3,
+    )
+
+    assert result["confirmed"] is True
+    assert result["retest_age_bars"] == 3
+    assert result["retest_max_age_bars"] == 3
+
+
+def test_breakout_retest_rejects_invalid_max_age_parameter(monkeypatch):
+    import screener.structure as structure
+
+    values = [candle(i, 104, 101, 103) for i in range(10)]
+    monkeypatch.setattr(structure, "confirmed_pivots", lambda *_args, **_kwargs: ([(2, 100.0)], []))
+    monkeypatch.setattr(structure, "atr", lambda *_args, **_kwargs: 2.0)
+
+    result = structure.breakout_and_retest(values, "LONG", retest_max_age_bars=True)
+
+    assert result["confirmed"] is False
+    assert "non-negative integer" in result["reason"]
+
+
+def test_short_breakout_retest_is_rejected_after_four_bars(monkeypatch):
+    import screener.structure as structure
+
+    values = [candle(i, 99, 96, 97) for i in range(10)]
+    values[2] = candle(2, 102, 100, 101)     # support pivot at 100 (mocked)
+    values[3] = candle(3, 99, 97, 98)        # breakdown
+    values[4] = candle(4, 98, 96, 97)        # no retest
+    values[5] = candle(5, 100.5, 98.5, 99.5) # valid short retest
+    for i in range(6, 10):
+        values[i] = candle(i, 99, 96, 97)    # remains below level, no renewed touch
+
+    monkeypatch.setattr(structure, "confirmed_pivots", lambda *_args, **_kwargs: ([], [(2, 100.0)]))
+    monkeypatch.setattr(structure, "atr", lambda *_args, **_kwargs: 2.0)
+
+    result = structure.breakout_and_retest(
+        values, "SHORT", left=1, right=1, lookback=30,
+        retest_lookback=8, retest_max_age_bars=3,
+    )
+
+    assert result["confirmed"] is False
+    assert result["retest_age_bars"] == 4
+    assert "too old" in result["reason"].lower()

@@ -345,7 +345,7 @@ def test_merge_state_merges_candidate_observations_idempotently_and_rejects_conf
         merge_state(local, target)
 
 
-def test_merge_state_rejects_monthly_candidate_observation_legacy_file(tmp_path):
+def test_merge_state_rejects_monthly_candidate_observation_file(tmp_path):
     remote, target = tmp_path / "remote", tmp_path / "target"
     remote.mkdir()
     target.mkdir()
@@ -355,7 +355,7 @@ def test_merge_state_rejects_monthly_candidate_observation_legacy_file(tmp_path)
         merge_state(remote, target)
 
 
-def test_merge_state_rejects_candidate_observation_in_wrong_utc_day_partition(tmp_path):
+def test_merge_state_rejects_candidate_observation_in_wrong_utc_day_file(tmp_path):
     remote, target = tmp_path / "remote", tmp_path / "target"
     remote.mkdir()
     target.mkdir()
@@ -366,5 +366,5 @@ def test_merge_state_rejects_candidate_observation_in_wrong_utc_day_partition(tm
     }
     _write_jsonl(remote / "candidate_observations" / "2026-12-07.jsonl", [record])
 
-    with pytest.raises(ValueError, match="timestamp does not match UTC partition"):
+    with pytest.raises(ValueError, match="timestamp does not match UTC file date"):
         merge_state(remote, target)

@@ -228,3 +228,14 @@ def test_missing_bitcoin_row_is_reported_when_relative_strength_cannot_be_comput
 
     assert enriched[0].rel_strength_vs_btc_pp is None
     assert any("BTC row/change unavailable" in warning for warning in stats.warnings)
+
+
+def test_quality_oi_uses_configured_30m_threshold_and_reports_dynamic_value():
+    row = mk("OI35", 10.0, 5.0, 1.0, 1.0, 1.0)
+    row.oi_usd = 35_000_000.0
+
+    accepted, _ = analyze_universe([row], {"thresholds": {"quality_oi_min_usd": 30_000_000.0}})
+    rejected, _ = analyze_universe([row], {"thresholds": {"quality_oi_min_usd": 40_000_000.0}})
+
+    assert not any("OI=$" in flag for flag in accepted[0].quality_flags)
+    assert any("<40m" in flag for flag in rejected[0].quality_flags)

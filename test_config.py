@@ -203,3 +203,11 @@ def test_shadow_fee_configuration_rejects_invalid_execution_type_and_notional(tm
     monkeypatch.setenv("SHADOW_NOTIONAL_USD", "0")
     with pytest.raises(ValueError, match="SHADOW_NOTIONAL_USD"):
         load_settings(tmp_path)
+
+
+def test_strategy_defaults_include_retest_age_three_and_oi_30m(tmp_path: Path, monkeypatch):
+    _set_required_secrets(monkeypatch)
+    settings = load_settings(tmp_path)
+    assert settings.p1["structure"]["retest_lookback_bars"] == 8
+    assert settings.p1["structure"]["retest_max_age_bars"] == 3
+    assert settings.p1["thresholds"]["quality_oi_min_usd"] == 30_000_000.0
