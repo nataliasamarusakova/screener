@@ -321,16 +321,17 @@ def test_merge_state_merges_candidate_observations_idempotently_and_rejects_conf
         "fetched_at": "2026-12-06T19:05:00+00:00", "contract_type": "PERPETUAL",
         "row_count": 1, "symbols": [{"symbol": "ETHUSDT_PERP", "scenarios": []}],
     }
-    _write_jsonl(remote / "candidate_observations" / "2026-12.jsonl", [remote_record])
-    _write_jsonl(local / "candidate_observations" / "2026-12.jsonl", [local_record])
+    daily_name = "2026-12-06.jsonl"
+    _write_jsonl(remote / "candidate_observations" / daily_name, [remote_record])
+    _write_jsonl(local / "candidate_observations" / daily_name, [local_record])
     target.mkdir()
     (target / "candidate_observations").mkdir()
-    (target / "candidate_observations" / "2026-12.jsonl").write_bytes(
-        (remote / "candidate_observations" / "2026-12.jsonl").read_bytes()
+    (target / "candidate_observations" / daily_name).write_bytes(
+        (remote / "candidate_observations" / daily_name).read_bytes()
     )
 
     merge_state(local, target)
-    merged_path = target / "candidate_observations" / "2026-12.jsonl"
+    merged_path = target / "candidate_observations" / daily_name
     merged = [json.loads(line) for line in merged_path.read_text().splitlines()]
     assert [item["fetched_at"] for item in merged] == [stamp, local_record["fetched_at"]]
 
@@ -339,6 +340,31 @@ def test_merge_state_merges_candidate_observations_idempotently_and_rejects_conf
     assert merged_path.read_bytes() == before
 
     conflicting = {**remote_record, "row_count": 2}
-    _write_jsonl(local / "candidate_observations" / "2026-12.jsonl", [conflicting])
+    _write_jsonl(local / "candidate_observations" / daily_name, [conflicting])
     with pytest.raises(ValueError, match="Conflicting candidate observations"):
         merge_state(local, target)
+
+
+def test_merge_state_rejects_monthly_candidate_observation_legacy_file(tmp_path):
+    remote, target = tmp_path / "remote", tmp_path / "target"
+    remote.mkdir()
+    target.mkdir()
+    _write_jsonl(remote / "candidate_observations" / "2026-12.jsonl", [])
+
+    with pytest.raises(ValueError, match="only UTC daily YYYY-MM-DD.jsonl"):
+        merge_state(remote, target)
+
+
+def test_merge_state_rejects_candidate_observation_in_wrong_utc_day_partition(tmp_path):
+    remote, target = tmp_path / "remote", tmp_path / "target"
+    remote.mkdir()
+    target.mkdir()
+    record = {
+        "record_type": "candidate_observation", "schema_version": 1,
+        "fetched_at": "2026-12-06T19:00:00+00:00", "contract_type": "PERPETUAL",
+        "row_count": 0, "symbols": [],
+    }
+    _write_jsonl(remote / "candidate_observations" / "2026-12-07.jsonl", [record])
+
+    with pytest.raises(ValueError, match="timestamp does not match UTC partition"):
+        merge_state(remote, target)

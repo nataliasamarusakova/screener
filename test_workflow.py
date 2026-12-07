@@ -44,9 +44,12 @@ def test_workflow_queues_pending_runs_and_does_not_commit_per_run_journal():
     assert "git add data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl" in workflow
     assert 'if [[ -f data/poll_state.json ]]; then' in workflow
     assert 'git add data/poll_state.json' in workflow
-    assert 'for journal in signal_evaluations signal_outcomes' in workflow
+    assert workflow.count('for journal in signal_evaluations signal_outcomes') == 3
     assert 'git add "data/$journal/"' in workflow
     assert 'cp -a "data/$journal/." "$state_backup/$journal/"' in workflow
+    assert 'copy_candidate_observations_daily "data/candidate_observations" "$state_backup/candidate_observations"' in workflow
+    assert 'for journal in "$source_dir"/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].jsonl' in workflow
+    assert 'cp -a "data/candidate_observations/."' not in workflow
     assert 'rm -rf "$state_backup/$journal"' in workflow
     assert "git add data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl data/runs.jsonl" not in workflow
     assert "touch data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl" in workflow

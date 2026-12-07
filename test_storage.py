@@ -992,14 +992,30 @@ def test_five_minute_candidate_observations_are_separate_from_independent_snapsh
     assert len(history) == 1
     assert store.snapshot_due(now, interval_hours=4, contract_type="PERPETUAL") is False
 
-    observation_file = next((tmp_path / "data" / "candidate_observations").glob("*.jsonl"))
-    saved = json.loads(observation_file.read_text().splitlines()[0])
+    observation_files = list((tmp_path / "data" / "candidate_observations").glob("*.jsonl"))
+    assert [path.name for path in observation_files] == [f"{now:%Y-%m-%d}.jsonl"]
+    saved = json.loads(observation_files[0].read_text().splitlines()[0])
     assert saved["record_type"] == "candidate_observation"
     assert saved["schema_version"] == 1
     assert saved["symbols"][0]["scenarios"][0]["failed_checks"][0][0] == "OI 4H growth"
 
 
-def test_candidate_observation_retention_prunes_expired_monthly_records(tmp_path):
+
+def test_candidate_observation_uses_utc_day_not_local_timestamp_date(tmp_path):
+    import json
+
+    store = Store(tmp_path / "data")
+    store.record_candidate_observation({
+        "fetched_at": "2026-12-07T00:30:00+02:00",
+        "contract_type": "PERPETUAL", "row_count": 0, "symbols": [],
+    })
+
+    files = list((tmp_path / "data" / "candidate_observations").glob("*.jsonl"))
+    assert [path.name for path in files] == ["2026-12-06.jsonl"]
+    saved = json.loads(files[0].read_text().splitlines()[0])
+    assert saved["fetched_at"] == "2026-12-06T22:30:00+00:00"
+
+def test_candidate_observation_retention_prunes_expired_daily_records(tmp_path):
     import json
 
     store = Store(tmp_path / "data")
@@ -1016,10 +1032,21 @@ def test_candidate_observation_retention_prunes_expired_monthly_records(tmp_path
     deleted = store.prune(candidate_observation_retention_days=30)
     assert deleted["candidate_observations_deleted"] == 1
     files = list((tmp_path / "data" / "candidate_observations").glob("*.jsonl"))
+    assert [path.name for path in files] == [f"{now:%Y-%m-%d}.jsonl"]
     records = [json.loads(line) for path in files for line in path.read_text().splitlines()]
     assert len(records) == 1
     assert records[0]["fetched_at"] == now.isoformat()
 
+
+
+def test_candidate_observation_storage_rejects_monthly_legacy_partition(tmp_path):
+    store = Store(tmp_path / "data")
+    legacy_dir = tmp_path / "data" / "candidate_observations"
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "2026-12.jsonl").write_text("{}\n")
+
+    with pytest.raises(ValueError, match="only UTC daily YYYY-MM-DD.jsonl"):
+        store.prune(candidate_observation_retention_days=30)
 
 def test_candidate_observation_rejects_mismatched_row_count(tmp_path):
     store = Store(tmp_path / "data")
