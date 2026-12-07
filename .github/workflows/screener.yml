@@ -284,13 +284,24 @@ jobs:
           state_backup="$(mktemp -d)"
           cleanup() { rm -rf "$state_backup"; }
           trap cleanup EXIT
+          copy_candidate_observations_daily() {
+            local source_dir="$1" target_dir="$2"
+            mkdir -p "$target_dir"
+            if [[ -d "$source_dir" ]]; then
+              for journal in "$source_dir"/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].jsonl; do
+                [[ -f "$journal" ]] || continue
+                cp -a "$journal" "$target_dir/"
+              done
+            fi
+          }
           cp data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl "$state_backup/"
-          for journal in signal_evaluations signal_outcomes candidate_observations; do
+          for journal in signal_evaluations signal_outcomes; do
             mkdir -p "$state_backup/$journal"
             if [[ -d "data/$journal" ]]; then
               cp -a "data/$journal/." "$state_backup/$journal/"
             fi
           done
+          copy_candidate_observations_daily "data/candidate_observations" "$state_backup/candidate_observations"
           if [[ -f data/poll_state.json ]]; then
             cp data/poll_state.json "$state_backup/"
           fi
@@ -360,13 +371,15 @@ jobs:
             if [[ "$attempt" -lt 5 ]]; then
               echo "::warning::State push failed; refreshing branch and merging append-only records before retry"
               cp data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl "$state_backup/"
-              for journal in signal_evaluations signal_outcomes candidate_observations; do
+              for journal in signal_evaluations signal_outcomes; do
                 rm -rf "$state_backup/$journal"
                 mkdir -p "$state_backup/$journal"
                 if [[ -d "data/$journal" ]]; then
                   cp -a "data/$journal/." "$state_backup/$journal/"
                 fi
               done
+              rm -rf "$state_backup/candidate_observations"
+              copy_candidate_observations_daily "data/candidate_observations" "$state_backup/candidate_observations"
               if [[ -f data/poll_state.json ]]; then
                 cp data/poll_state.json "$state_backup/"
               else
