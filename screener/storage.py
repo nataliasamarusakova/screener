@@ -211,6 +211,12 @@ class Store:
         stamp = cls._as_utc_datetime(timestamp)
         return directory / f"{stamp:%Y-%m}.jsonl"
 
+    @classmethod
+    def _daily_jsonl_path(cls, directory: Path, timestamp: Any) -> Path:
+        """Return the UTC-day partition for a candidate observation."""
+        stamp = cls._as_utc_datetime(timestamp)
+        return directory / f"{stamp:%Y-%m-%d}.jsonl"
+
     @staticmethod
     def _monthly_files(directory: Path) -> list[Path]:
         if not directory.exists():
@@ -226,6 +232,30 @@ class Store:
         for path in cls._monthly_files(directory):
             records.extend(cls._read_jsonl_strict(path))
         return records
+
+    @staticmethod
+    def _daily_files(directory: Path) -> list[Path]:
+        """List daily partitions and fail closed on any non-daily JSONL file.
+
+        Candidate observations intentionally have no monthly compatibility or
+        migration path. An unexpected JSONL filename is a stale/invalid state
+        that must be dealt with explicitly rather than silently imported.
+        """
+        if not directory.exists():
+            return []
+        files = sorted(path for path in directory.iterdir() if path.is_file() and path.suffix == ".jsonl")
+        invalid = [path.name for path in files if not re.fullmatch(r"\d{4}-\d{2}-\d{2}\.jsonl", path.name)]
+        if invalid:
+            raise ValueError(
+                "Candidate observation journal accepts only UTC daily YYYY-MM-DD.jsonl files; "
+                f"unexpected file(s): {', '.join(invalid)}"
+            )
+        for path in files:
+            try:
+                datetime.strptime(path.stem, "%Y-%m-%d")
+            except ValueError as exc:
+                raise ValueError(f"Invalid daily candidate observation filename: {path}") from exc
+        return files
 
     @staticmethod
     def _signal_evaluation_key(record: dict[str, Any]) -> tuple[Any, ...]:
@@ -1157,7 +1187,7 @@ class Store:
         normalized["fetched_at"] = stamp.isoformat()
         normalized.setdefault("record_type", "candidate_observation")
         normalized.setdefault("schema_version", 1)
-        path = self._monthly_jsonl_path(self.candidate_observations_dir, stamp)
+        path = self._daily_jsonl_path(self.candidate_observations_dir, stamp)
         self._append_jsonl(path, normalized)
         return path
 
@@ -1461,7 +1491,7 @@ class Store:
             cutoff=now - timedelta(days=max(1, signal_outcome_retention_days)),
             preserve_signal_ids=active_signal_ids,
         )
-        deleted_candidate_observations = self._prune_monthly_records(
+        deleted_candidate_observations = self._prune_daily_records(
             self.candidate_observations_dir, timestamp_field="fetched_at",
             cutoff=now - timedelta(days=max(1, candidate_observation_retention_days)),
         )
@@ -1477,6 +1507,38 @@ class Store:
             "signal_outcomes_deleted": deleted_outcomes,
             "candidate_observations_deleted": deleted_candidate_observations,
         }
+
+
+    def _prune_daily_records(
+        self, directory: Path, *, timestamp_field: str, cutoff: datetime,
+    ) -> int:
+        """Prune daily candidate-observation partitions without legacy imports."""
+        deleted = 0
+        for path in self._daily_files(directory):
+            records = self._read_jsonl_strict(path)
+            kept: list[dict[str, Any]] = []
+            for item in records:
+                try:
+                    stamp = self._as_utc_datetime(item.get(timestamp_field))
+                except (TypeError, ValueError, OverflowError):
+                    # Keep malformed observations for explicit investigation.
+                    kept.append(item)
+                    continue
+                if stamp.strftime("%Y-%m-%d") != path.stem:
+                    raise ValueError(
+                        f"Candidate observation timestamp does not match UTC partition: "
+                        f"{path.name} contains fetched_at={stamp.isoformat()}"
+                    )
+                if stamp >= cutoff:
+                    kept.append(item)
+                else:
+                    deleted += 1
+            if len(kept) != len(records):
+                if kept:
+                    self._rewrite_jsonl(path, kept)
+                else:
+                    path.unlink(missing_ok=True)
+        return deleted
 
     def _prune_monthly_records(
         self, directory: Path, *, timestamp_field: str, cutoff: datetime,

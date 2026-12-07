@@ -307,15 +307,24 @@ def _merge_monthly_append_only(
     return result
 
 def _merge_candidate_observations(source_dir: Path, target_dir: Path) -> dict[str, str]:
-    """Merge 5-minute poll telemetry by (contract, fetched_at), failing on conflicts."""
-    filename_pattern = re.compile(r"^\d{4}-\d{2}\.jsonl$")
+    """Merge 5-minute telemetry into UTC daily files; reject all non-daily state."""
+    filename_pattern = re.compile(r"^\d{4}-\d{2}-\d{2}\.jsonl$")
     records_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     for folder in (target_dir, source_dir):
         if not folder.exists():
             continue
         for path in sorted(folder.iterdir()):
-            if not path.is_file() or not filename_pattern.fullmatch(path.name):
+            if not path.is_file() or path.suffix != ".jsonl":
                 continue
+            if not filename_pattern.fullmatch(path.name):
+                raise ValueError(
+                    "Candidate observation journal accepts only UTC daily "
+                    f"YYYY-MM-DD.jsonl files; unexpected file: {path}"
+                )
+            try:
+                datetime.strptime(path.stem, "%Y-%m-%d")
+            except ValueError as exc:
+                raise ValueError(f"Invalid daily candidate observation filename: {path}") from exc
             for record in _read_jsonl(path, strict_tail=True):
                 if record.get("record_type") != "candidate_observation":
                     raise ValueError(f"Unexpected record type in candidate observation journal: {path}")
@@ -323,6 +332,12 @@ def _merge_candidate_observations(source_dir: Path, target_dir: Path) -> dict[st
                 contract = str(record.get("contract_type") or "").upper()
                 if not contract or not isinstance(record.get("symbols"), list):
                     raise ValueError(f"Invalid candidate observation identity in {path}")
+                expected_name = f"{stamp:%Y-%m-%d}.jsonl"
+                if path.name != expected_name:
+                    raise ValueError(
+                        f"Candidate observation timestamp does not match UTC partition: "
+                        f"{path.name} contains fetched_at={stamp.isoformat()}"
+                    )
                 key = (contract, stamp.isoformat())
                 previous = records_by_key.get(key)
                 if previous is not None and _canonical(previous) != _canonical(record):
@@ -332,14 +347,14 @@ def _merge_candidate_observations(source_dir: Path, target_dir: Path) -> dict[st
     grouped: dict[str, list[dict[str, Any]]] = {}
     for record in records_by_key.values():
         stamp = _record_time(record, "fetched_at", "candidate_observations")
-        grouped.setdefault(f"{stamp:%Y-%m}.jsonl", []).append(record)
+        grouped.setdefault(f"{stamp:%Y-%m-%d}.jsonl", []).append(record)
     result: dict[str, str] = {}
-    for month, records in grouped.items():
+    for day, records in grouped.items():
         records.sort(key=lambda item: (
             _record_time(item, "fetched_at", "candidate_observations"),
             str(item.get("contract_type") or ""),
         ))
-        result[month] = "".join(_canonical(item) + "\n" for item in records)
+        result[day] = "".join(_canonical(item) + "\n" for item in records)
     return result
 
 
@@ -374,7 +389,7 @@ def merge_state(source_dir: Path, target_dir: Path) -> None:
         source_dir / "signal_outcomes", target_dir / "signal_outcomes",
         record_type="outcome",
     )
-    candidate_observation_months = _merge_candidate_observations(
+    candidate_observation_days = _merge_candidate_observations(
         source_dir / "candidate_observations", target_dir / "candidate_observations",
     )
 
@@ -387,8 +402,8 @@ def merge_state(source_dir: Path, target_dir: Path) -> None:
         _write_atomic(target_dir / "signal_evaluations" / month, content)
     for month, content in outcome_months.items():
         _write_atomic(target_dir / "signal_outcomes" / month, content)
-    for month, content in candidate_observation_months.items():
-        _write_atomic(target_dir / "candidate_observations" / month, content)
+    for day, content in candidate_observation_days.items():
+        _write_atomic(target_dir / "candidate_observations" / day, content)
 
 
 def main() -> None:
