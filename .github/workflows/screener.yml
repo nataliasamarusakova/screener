@@ -125,10 +125,14 @@ jobs:
           with sync_playwright() as playwright:
               browser = playwright.chromium.launch(headless=True)
               try:
-                  page = browser.new_page()
-                  # Exercise the exact synchronous API used by CoinalyzeScraper.
-                  Stealth().apply_stealth_sync(page)
-                  page.set_content("<html><body><main>chromium-ready</main></body></html>")
+                  context = browser.new_context()
+                  # playwright-stealth 2.x installs init scripts on the context.
+                  # Apply it before creating a page or navigating to a document.
+                  Stealth().apply_stealth_sync(context)
+                  page = context.new_page()
+                  page.goto(
+                      "data:text/html,<html><body><main>chromium-ready</main></body></html>"
+                  )
                   actual = page.locator("main").inner_text()
                   if actual != "chromium-ready":
                       raise RuntimeError(f"Unexpected Chromium smoke-test result: {actual!r}")
