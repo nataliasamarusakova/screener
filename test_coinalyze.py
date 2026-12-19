@@ -221,6 +221,7 @@ def test_fetch_table_uses_session_cookies_and_reads_the_saved_page(monkeypatch):
             captured["cookies"] = cookies
 
         def new_page(self):
+            captured.setdefault("browser_order", []).append("new_page")
             return FakePage()
 
         def close(self):
@@ -248,7 +249,11 @@ def test_fetch_table_uses_session_cookies_and_reads_the_saved_page(monkeypatch):
     playwright_pkg.sync_api = sync_api
     monkeypatch.setitem(sys.modules, "playwright", playwright_pkg)
     monkeypatch.setitem(sys.modules, "playwright.sync_api", sync_api)
-    monkeypatch.setattr("screener.coinalyze._apply_stealth", lambda _page: None)
+    def record_stealth(target):
+        captured["stealth_target"] = target
+        captured.setdefault("browser_order", []).append("stealth")
+
+    monkeypatch.setattr("screener.coinalyze._apply_stealth", record_stealth)
 
     result = fetch_table(
         url=TEST_TABLE_URL,
@@ -262,6 +267,8 @@ def test_fetch_table_uses_session_cookies_and_reads_the_saved_page(monkeypatch):
     assert result.missing_columns == []
     assert captured["url"] == TEST_TABLE_URL
     assert captured["wait_until"] == "commit"
+    assert captured["browser_order"].index("stealth") < captured["browser_order"].index("new_page")
+    assert captured["stealth_target"] is not None
     assert {row.symbol for row in result.rows} == {"BTCUSDT_PERP.A", "ETHUSDT_PERP.A"}
     assert [cookie["name"] for cookie in captured["cookies"]] == [
         "p_sid", "chat_sid", "cookies_accepted"

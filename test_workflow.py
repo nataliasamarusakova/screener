@@ -26,7 +26,8 @@ def test_workflow_verifies_exact_runtime_dependencies_and_stealth_browser_api():
     assert "Verify pinned runtime dependencies" in workflow
     assert '"playwright-stealth": "2.0.3"' in workflow
     assert "from playwright_stealth import Stealth" in workflow
-    assert "Stealth().apply_stealth_sync(page)" in workflow
+    assert "Stealth().apply_stealth_sync(context)" in workflow
+    assert workflow.index("Stealth().apply_stealth_sync(context)") < workflow.index("page = context.new_page()")
     assert 'page.evaluate("navigator.webdriver")' in workflow
 
 
