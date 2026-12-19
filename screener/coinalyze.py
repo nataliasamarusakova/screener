@@ -469,18 +469,20 @@ def build_session_cookies(p_sid: str, chat_sid: str) -> list[dict[str, Any]]:
     ]
 
 
-def _apply_stealth(page: Any) -> None:
+def _apply_stealth(context: Any) -> None:
     try:
         from playwright_stealth import Stealth
-        Stealth().apply_stealth_sync(page)
-    except (ImportError, AttributeError):
-        try:
-            from playwright_stealth import stealth_sync
-            stealth_sync(page)
-        except ImportError as exc:
-            raise CoinalyzeError(
-                "playwright-stealth не установлен. Проверь шаг установки зависимостей в GitHub Actions."
-            ) from exc
+    except ImportError as exc:
+        raise CoinalyzeError(
+            "playwright-stealth не установлен. Проверь шаг установки зависимостей в GitHub Actions."
+        ) from exc
+    try:
+        Stealth().apply_stealth_sync(context)
+    except AttributeError as exc:
+        raise CoinalyzeError(
+            "Неподдерживаемый API playwright-stealth: требуется версия 2.x "
+            "с apply_stealth_sync(BrowserContext)."
+        ) from exc
 
 
 def _is_retryable_browser_exception(exc: Exception) -> bool:
@@ -994,9 +996,12 @@ def fetch_table(
             timezone_id="Europe/Berlin",
             viewport={"width": 1920, "height": 1080},
         )
+        # playwright-stealth 2.x installs init scripts on the context. Apply
+        # it before creating the page so the scripts are present before the
+        # first document is loaded.
+        _apply_stealth(context)
         context.add_cookies(session_cookies)
         page = context.new_page()
-        _apply_stealth(page)
         try:
             first_html = _page_content_with_retry(
                 page, url, timeout_ms, attempts=page_attempts, retry_backoff_sec=retry_backoff_sec
