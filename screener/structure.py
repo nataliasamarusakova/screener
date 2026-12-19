@@ -227,6 +227,9 @@ def breakout_and_retest(
     for pivot_idx, level in reversed(pivots):
         if side == "LONG" and _has_unbroken_higher_pivot(candles, highs, pivot_idx, level):
             continue
+        # Note: SHORT breakdown-retests intentionally allow a newer unbroken
+        # lower swing low created by the breakdown impulse prior to the retest
+        # of the broken support level.
         state = "WAIT_BREAKOUT"
         breakout_idx: int | None = None
         retest_idx: int | None = None
@@ -275,7 +278,8 @@ def breakout_and_retest(
                 state = "WAIT_BREAKOUT"
                 breakout_idx = None
                 retest_idx = None
-            elif retest_holds(candle, level):
+            elif (retest_holds(candle, level) and breakout_idx is not None
+                  and index - breakout_idx <= safe_retest_lookback):
                 retest_idx = index
 
         if state == "VALID_RETEST" and retest_idx is not None and retest_idx >= earliest_retest:

@@ -377,6 +377,8 @@ class BinanceClient:
         *,
         start_time_ms: int | None = None,
         end_time_ms: int | None = None,
+        min_candles: int = 20,
+        allow_stale: bool = False,
     ) -> list[Candle]:
         resolved = self.resolve_symbol(coinalyze_symbol)
         if not resolved:
@@ -388,6 +390,11 @@ class BinanceClient:
         }
         if interval not in durations:
             raise ValueError(f"Unsupported Binance candle interval: {interval}")
+        minimum = int(min_candles)
+        if minimum < 1 or minimum > 1500:
+            raise ValueError("min_candles must be between 1 and 1500")
+        if allow_stale and (start_time_ms is None or end_time_ms is None):
+            raise ValueError("allow_stale requires an explicit bounded candle range")
         duration_ms = durations[interval]
         params: dict[str, Any] = {
             "symbol": resolved, "interval": interval,
@@ -452,12 +459,39 @@ class BinanceClient:
                          if result[idx].open_time_ms - result[idx - 1].open_time_ms != duration_ms), None)
         if last_gap is not None:
             result = result[last_gap:]
-        if len(result) < 20:
-            raise BinanceDataError(f"Only {len(result)} consecutive valid closed {interval} candles for {resolved}; need at least 20")
+        if len(result) < minimum:
+            raise BinanceDataError(
+                f"Only {len(result)} consecutive valid closed {interval} candles for {resolved}; need at least {minimum}"
+            )
         latest_age = now_ms - result[-1].close_time_ms
-        if latest_age > duration_ms + 120_000:
+        if not allow_stale and latest_age > duration_ms + 120_000:
             raise BinanceDataError(f"Stale {interval} candles for {resolved}: latest closed candle is {latest_age / 60_000:.1f} minutes old")
         return result
+
+    def fetch_book_ticker(self, coinalyze_symbol: str) -> dict[str, Any]:
+        """Fetch a fresh USD-M best bid/ask quote for a pre-send price guard."""
+        resolved = self.resolve_symbol(coinalyze_symbol)
+        if not resolved:
+            raise BinanceDataError(f"No active Binance USDT perpetual for Coinalyze symbol {coinalyze_symbol}")
+        payload = self._get_json("/fapi/v1/ticker/bookTicker", {"symbol": resolved})
+        if not isinstance(payload, dict):
+            raise BinanceDataError(f"Unexpected Binance book ticker response for {resolved}")
+        if str(payload.get("symbol") or "").upper() != resolved:
+            raise BinanceDataError(f"Binance book ticker symbol mismatch for {resolved}")
+        try:
+            bid = float(payload["bidPrice"])
+            ask = float(payload["askPrice"])
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise BinanceDataError(f"Invalid Binance best bid/ask for {resolved}") from exc
+        if not math.isfinite(bid) or not math.isfinite(ask) or bid <= 0 or ask <= bid:
+            raise BinanceDataError(f"Invalid/crossed Binance best bid/ask for {resolved}: bid={bid}, ask={ask}")
+        return {
+            "symbol": resolved,
+            "best_bid": bid,
+            "best_ask": ask,
+            "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
+            "source": "BINANCE_USDM_BOOK_TICKER",
+        }
 
     def fetch_orderbook_diagnostics(
         self, coinalyze_symbol: str, *, limit: int = 100, notional_usd: float = 0.0
@@ -759,8 +793,13 @@ class SpotMarketClient:
                 candles.append(candle)
         unique = {item.open_time_ms: item for item in candles}
         result = [unique[key] for key in sorted(unique)]
-        last_gap = next((idx for idx in range(len(result) - 1, 0, -1)
+        last_gap = next((idx for idx in range(1, len(result))
                          if result[idx].open_time_ms - result[idx - 1].open_time_ms != duration_ms), None)
         if last_gap is not None:
-            result = result[last_gap:]
+            left = result[last_gap - 1].open_time_ms
+            right = result[last_gap].open_time_ms
+            raise SpotDataError(
+                f"DATA_GAP: Binance Spot {interval} candles for {symbol} are discontinuous "
+                f"between open_time_ms={left} and {right}"
+            )
         return result

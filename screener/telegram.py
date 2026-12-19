@@ -172,6 +172,18 @@ def _signal_warnings(result: ScenarioResult, row: EnrichedRow, technical: dict[s
             warnings.append("Цена растёт при падающем OI 24H: движение может быть закрытием SHORT")
     if m.btc_corr7d is not None and m.btc_corr7d > 0.7 and _base_symbol(result.symbol) != "BTC":
         warnings.append(f"BTC Corr. 7D {_number(m.btc_corr7d, 2, signed=True)} — высокая связь с BTC")
+    last_1h = technical.get("last_closed_1h") or {}
+    entry_reference = technical.get("pre_send_market_price")
+    if not isinstance(entry_reference, (int, float)) or not math.isfinite(float(entry_reference)) or float(entry_reference) <= 0:
+        entry_reference = last_1h.get("close")
+    inv_level = scenario_invalidation(direction, result.scenario, technical).get("level")
+    if (
+        isinstance(entry_reference, (int, float)) and math.isfinite(float(entry_reference)) and float(entry_reference) > 0
+        and isinstance(inv_level, (int, float)) and math.isfinite(float(inv_level)) and float(inv_level) > 0
+    ):
+        stop_pct = abs(float(entry_reference) - float(inv_level)) / float(entry_reference) * 100.0
+        if stop_pct < 0.75:
+            warnings.append(f"Узкий стоп: {_percent(stop_pct, 2, signed=False)} — повышенная доля комиссий в R")
     return list(dict.fromkeys(warnings))
 
 
@@ -200,6 +212,7 @@ def format_alert(
         raise ValueError(f"No resolved Binance USDT perpetual for {m.symbol}")
     name = str(m.name or _base_symbol(m.symbol)).strip()
     warnings = _signal_warnings(result, row, technical)
+    level = scenario_invalidation(direction, result.scenario, technical).get("level")
     status_parts = ["CONFIRMED", f"P1 {result.passed_count}/{result.total_count}"]
     if result.status == "CONFIRMED_SIGNAL_WITH_WARNING" or warnings:
         status_parts.append("WARNING")
@@ -208,6 +221,7 @@ def format_alert(
         f"<b>{_esc(_scenario_code(result.scenario))} · {' · '.join(status_parts)}</b>",
         "",
         "<b>MARKET</b>",
+        "Entry / current quote: <code>pending</code>",
         f"Price 24H: <code>{_percent(m.chg24_pct, 2)}</code>",
         f"Futures / Spot: <code>{_number(m.futures_imbalance_4h, 4, signed=True)}</code> / <code>{_number(m.spot_imbalance_4h, 4, signed=True)}</code>",
         f"Buy F/S: <code>{_percent(row.futures_buy_share_pct, 2, signed=False)}</code> / <code>{_percent(row.spot_buy_share_pct, 2, signed=False)}</code>",
@@ -244,8 +258,21 @@ def format_alert(
             lines.append(f"4H context: {_esc(relation)}")
     invalidation = scenario_invalidation(direction, result.scenario, technical)
     level = invalidation.get("level")
-    if not isinstance(level, (int, float)) or not math.isfinite(float(level)):
+    if not isinstance(level, (int, float)) or not math.isfinite(float(level)) or float(level) <= 0:
         raise ValueError(f"No valid 1H invalidation level for {result.scenario}")
+    entry_reference = technical.get("pre_send_market_price")
+    if not isinstance(entry_reference, (int, float)) or not math.isfinite(float(entry_reference)) or float(entry_reference) <= 0:
+        entry_reference = (technical.get("last_closed_1h") or {}).get("close")
+    current_quote = technical.get("pre_send_delivery_market_price", technical.get("pre_send_market_price"))
+    if not isinstance(current_quote, (int, float)) or not math.isfinite(float(current_quote)) or float(current_quote) <= 0:
+        current_quote = m.price
+    lines[4] = f"Entry: <code>{_number(entry_reference, 8)}</code> · Current: <code>{_number(current_quote, 8)}</code>"
+    stop_distance = (
+        abs(float(entry_reference) - float(level)) / float(entry_reference) * 100.0
+        if isinstance(entry_reference, (int, float)) and math.isfinite(float(entry_reference)) and float(entry_reference) > 0
+        else None
+    )
+    lines.insert(5, f"Stop distance from entry: <code>{_percent(stop_distance, 2, signed=False)}</code>")
     comparator = "ниже" if direction == "LONG" else "выше"
     lines.append(f"Invalidation: 1H close {comparator} <code>{_number(level, 8)}</code>")
     if warnings:

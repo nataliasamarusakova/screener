@@ -42,6 +42,7 @@ class Store:
         self.signal_evaluations_dir = self.data_dir / "signal_evaluations"
         self.candidate_observations_dir = self.data_dir / "candidate_observations"
         self.signal_outcomes_dir = self.data_dir / "signal_outcomes"
+        self.universe_candles_1h_dir = self.data_dir / "universe_candles_1h"
         if create_files:
             for path in self.paths:
                 path.touch(exist_ok=True)
@@ -54,6 +55,7 @@ class Store:
         self._signal_evaluation_keys: set[tuple[Any, ...]] | None = None
         self._signal_outcome_keys: set[tuple[Any, ...]] | None = None
         self._signal_outcomes_cache: list[dict[str, Any]] | None = None
+        self._universe_candle_keys: set[tuple[str, int]] | None = None
 
     @property
     def paths(self) -> tuple[Path, Path, Path, Path]:
@@ -917,6 +919,11 @@ class Store:
         entry_reference_time_ms: int | None = None,
         entry_reference_1h_open_time_ms: int | None = None,
         entry_reference_type: str | None = None,
+        signal_opened_at_ms: int | None = None,
+        pre_send_market_price: float | None = None,
+        pre_send_market_price_at_ms: int | None = None,
+        pre_send_market_price_source: str | None = None,
+        pre_send_spread_bps: float | None = None,
         strategy_version: str | None = None,
         outcome_as_of_1h_open_time_ms: int | None = None,
         shadow_maker_fee_bps: float | None = None,
@@ -924,6 +931,7 @@ class Store:
         shadow_entry_execution_type: str | None = None,
         shadow_exit_execution_type: str | None = None,
         shadow_notional_usd: float | None = None,
+        signal_telemetry: dict[str, Any] | None = None,
     ) -> None:
         """Append a notification using the current recipient/contract schema."""
         if not str(event_key).strip():
@@ -987,6 +995,28 @@ class Store:
             record["entry_reference_1h_open_time_ms"] = int(entry_reference_1h_open_time_ms)
         if entry_reference_type:
             record["entry_reference_type"] = str(entry_reference_type)
+        if signal_opened_at_ms is not None:
+            value = int(signal_opened_at_ms)
+            if value <= 0:
+                raise ValueError("signal_opened_at_ms must be positive")
+            record["signal_opened_at_ms"] = value
+        if pre_send_market_price is not None:
+            value = float(pre_send_market_price)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError("pre_send_market_price must be finite and positive")
+            record["pre_send_market_price"] = value
+        if pre_send_market_price_at_ms is not None:
+            value = int(pre_send_market_price_at_ms)
+            if value <= 0:
+                raise ValueError("pre_send_market_price_at_ms must be positive")
+            record["pre_send_market_price_at_ms"] = value
+        if pre_send_market_price_source:
+            record["pre_send_market_price_source"] = str(pre_send_market_price_source)
+        if pre_send_spread_bps is not None:
+            value = float(pre_send_spread_bps)
+            if not math.isfinite(value) or value < 0:
+                raise ValueError("pre_send_spread_bps must be finite and non-negative")
+            record["pre_send_spread_bps"] = value
         if strategy_version:
             record["strategy_version"] = str(strategy_version)
 
@@ -1015,6 +1045,10 @@ class Store:
             record["shadow_notional_usd"] = value
         if error:
             record["error"] = str(error)[:500]
+        if signal_telemetry:
+            record["signal_telemetry"] = self._json_safe({
+                str(key): value for key, value in signal_telemetry.items() if value is not None
+            })
         cache_was_current = (
             self._notification_cache is not None
             and self._notification_cache_signature == self._notification_file_signature()
@@ -1059,6 +1093,12 @@ class Store:
                 "entry_reference_time_ms": record.get("entry_reference_time_ms"),
                 "entry_reference_1h_open_time_ms": record.get("entry_reference_1h_open_time_ms"),
                 "entry_reference_type": record.get("entry_reference_type"),
+                "signal_opened_at_ms": record.get("signal_opened_at_ms"),
+                "pre_send_market_price": record.get("pre_send_market_price"),
+                "pre_send_market_price_at_ms": record.get("pre_send_market_price_at_ms"),
+                "pre_send_market_price_source": record.get("pre_send_market_price_source"),
+                "pre_send_spread_bps": record.get("pre_send_spread_bps"),
+                "delivery_status": record.get("delivery_status"),
                 "invalidation_level": record.get("invalidation_level"),
                 "strategy_version": record.get("strategy_version"),
                 "shadow_maker_fee_bps": record.get("shadow_maker_fee_bps"),
@@ -1068,9 +1108,25 @@ class Store:
                 "shadow_notional_usd": record.get("shadow_notional_usd"),
                 "data_quality": {
                     "entry_reference_available": record.get("entry_reference") is not None,
+                    "entry_reference_is_executable_fill": False,
+                    "entry_reference_type": record.get("entry_reference_type"),
+                    "pre_send_market_price_source": record.get("pre_send_market_price_source"),
                     "execution_assumptions": "SNAPSHOTTED_AT_SIGNAL_OPEN"
                     if record.get("shadow_notional_usd") is not None else "NOT_AVAILABLE",
                 },
+                **({
+                    key: value for key, value in (signal_telemetry or {}).items()
+                    if key not in {
+                        "signal_id", "outcome_event", "evaluation_horizon", "exit_model_version",
+                        "as_of_1h_open_time_ms", "event_at", "symbol", "scenario", "contract_type",
+                        "direction", "entry_reference", "entry_reference_time_ms",
+                        "entry_reference_1h_open_time_ms", "entry_reference_type",
+                        "invalidation_level", "strategy_version", "shadow_maker_fee_bps",
+                        "shadow_taker_fee_bps", "shadow_entry_execution_type",
+                        "shadow_exit_execution_type", "shadow_notional_usd", "data_quality",
+                    }
+                    and value is not None
+                }),
             })
         elif (
             normalized_state in {"CANCELLED", "CANCELED", "REVERSED"}
@@ -1321,6 +1377,58 @@ class Store:
             "error": error,
         })
 
+    @staticmethod
+    def _universe_candle_key(record: dict[str, Any]) -> tuple[str, int]:
+        return (
+            str(record.get("symbol") or "").upper(),
+            int(record["open_time_ms"]),
+        )
+
+    def _ensure_universe_candle_keys(self) -> set[tuple[str, int]]:
+        if self._universe_candle_keys is None:
+            keys: set[tuple[str, int]] = set()
+            for item in self._read_monthly_jsonl(self.universe_candles_1h_dir):
+                try:
+                    keys.add(self._universe_candle_key(item))
+                except (KeyError, TypeError, ValueError):
+                    continue
+            self._universe_candle_keys = keys
+        return self._universe_candle_keys
+
+    def has_universe_candle_1h(self, symbol: str, open_time_ms: int) -> bool:
+        return (str(symbol).upper(), int(open_time_ms)) in self._ensure_universe_candle_keys()
+
+    def record_universe_candle_1h(self, record: dict[str, Any]) -> bool:
+        """Append one closed 1H candle for counterfactual replay (deduped by symbol + open_time_ms)."""
+        required = ("symbol", "open_time_ms", "close_time_ms", "open", "high", "low", "close")
+        missing = [field for field in required if field not in record or record[field] is None]
+        if missing:
+            raise ValueError(f"Universe 1H candle missing required fields: {', '.join(missing)}")
+        normalized = dict(record)
+        normalized["symbol"] = str(normalized["symbol"]).upper().strip()
+        if not normalized["symbol"]:
+            raise ValueError("Universe 1H candle symbol must be non-empty")
+        normalized["open_time_ms"] = int(normalized["open_time_ms"])
+        normalized["close_time_ms"] = int(normalized["close_time_ms"])
+        key = self._universe_candle_key(normalized)
+        keys = self._ensure_universe_candle_keys()
+        if key in keys:
+            return False
+        path = self._monthly_jsonl_path(self.universe_candles_1h_dir, normalized["open_time_ms"])
+        self._append_jsonl(path, normalized)
+        keys.add(key)
+        return True
+
+    def universe_candles_1h(self, symbol: str | None = None) -> list[dict[str, Any]]:
+        records = self._read_monthly_jsonl(self.universe_candles_1h_dir)
+        if symbol is not None:
+            expected = str(symbol).upper()
+            records = [item for item in records if str(item.get("symbol") or "").upper() == expected]
+        return sorted(
+            records,
+            key=lambda item: (str(item.get("symbol") or ""), int(item.get("open_time_ms") or 0)),
+        )
+
     def prune(
         self,
         *,
@@ -1330,6 +1438,7 @@ class Store:
         signal_evaluation_retention_days: int = 180,
         signal_outcome_retention_days: int = 365,
         candidate_observation_retention_days: int = 30,
+        universe_candles_retention_days: int = 90,
     ) -> dict[str, int]:
         """Compact expired JSONL history without changing retained observations."""
         now = datetime.now(timezone.utc)
@@ -1492,9 +1601,14 @@ class Store:
             self.candidate_observations_dir, timestamp_field="fetched_at",
             cutoff=now - timedelta(days=max(1, candidate_observation_retention_days)),
         )
+        deleted_universe_candles = self._prune_monthly_records(
+            self.universe_candles_1h_dir, timestamp_field="open_time_ms",
+            cutoff=now - timedelta(days=max(1, universe_candles_retention_days)),
+        )
         self._signal_evaluation_keys = None
         self._signal_outcome_keys = None
         self._signal_outcomes_cache = None
+        self._universe_candle_keys = None
 
         return {
             "snapshots_deleted": deleted_snapshots,
@@ -1503,6 +1617,7 @@ class Store:
             "signal_evaluations_deleted": deleted_evaluations,
             "signal_outcomes_deleted": deleted_outcomes,
             "candidate_observations_deleted": deleted_candidate_observations,
+            "universe_candles_1h_deleted": deleted_universe_candles,
         }
 
     def _prune_daily_records(

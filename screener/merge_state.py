@@ -357,6 +357,37 @@ def _merge_candidate_observations(source_dir: Path, target_dir: Path) -> dict[st
     return result
 
 
+def _merge_universe_candles_1h(source_dir: Path, target_dir: Path) -> dict[str, str]:
+    """Merge monthly closed-1H universe candles by (symbol, open_time_ms)."""
+    filename_pattern = re.compile(r"^\d{4}-\d{2}\.jsonl$")
+    records_by_key: dict[tuple[str, int], dict[str, Any]] = {}
+    for folder in (target_dir, source_dir):
+        if not folder.exists():
+            continue
+        for path in sorted(folder.iterdir()):
+            if not path.is_file() or not filename_pattern.fullmatch(path.name):
+                continue
+            for record in _read_jsonl(path, strict_tail=True):
+                symbol = str(record.get("symbol") or "").upper().strip()
+                raw_open = record.get("open_time_ms")
+                if not symbol or raw_open is None:
+                    raise ValueError(f"Invalid universe 1H candle identity in {path}")
+                key = (symbol, int(raw_open))
+                previous = records_by_key.get(key)
+                if previous is not None and _canonical(previous) != _canonical(record):
+                    raise ValueError(f"Conflicting universe 1H candle records for identity={key!r}")
+                records_by_key.setdefault(key, record)
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for record in records_by_key.values():
+        stamp = datetime.fromtimestamp(int(record["open_time_ms"]) / 1000.0, tz=timezone.utc)
+        grouped.setdefault(f"{stamp:%Y-%m}.jsonl", []).append(record)
+    result: dict[str, str] = {}
+    for month, records in grouped.items():
+        records.sort(key=lambda item: (str(item.get("symbol") or ""), int(item.get("open_time_ms") or 0)))
+        result[month] = "".join(_canonical(item) + "\n" for item in records)
+    return result
+
+
 def merge_state(source_dir: Path, target_dir: Path) -> None:
     source_dir = Path(source_dir)
     target_dir = Path(target_dir)
@@ -391,6 +422,9 @@ def merge_state(source_dir: Path, target_dir: Path) -> None:
     candidate_observation_days = _merge_candidate_observations(
         source_dir / "candidate_observations", target_dir / "candidate_observations",
     )
+    universe_candle_months = _merge_universe_candles_1h(
+        source_dir / "universe_candles_1h", target_dir / "universe_candles_1h",
+    )
 
     _write_atomic(target_dir / "snapshots.jsonl", "".join(_canonical(row) + "\n" for row in manifests))
     _write_atomic(target_dir / "market_rows.jsonl", "".join(_canonical(row) + "\n" for row in market_rows))
@@ -403,6 +437,8 @@ def merge_state(source_dir: Path, target_dir: Path) -> None:
         _write_atomic(target_dir / "signal_outcomes" / month, content)
     for day, content in candidate_observation_days.items():
         _write_atomic(target_dir / "candidate_observations" / day, content)
+    for month, content in universe_candle_months.items():
+        _write_atomic(target_dir / "universe_candles_1h" / month, content)
 
 
 def main() -> None:

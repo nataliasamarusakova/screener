@@ -1096,9 +1096,9 @@ def fetch_table(
                 page_rows, page_headers, page_missing, page_missing_required = parse_table(html)
                 if headers and page_headers != headers:
                     raise IncompleteUniverseError(f"Coinalyze table schema changed between pages (page {page_no}); refusing mixed-schema universe")
-                if missing_columns and page_missing != missing_columns:
+                if page_no > 1 and page_missing != missing_columns:
                     raise IncompleteUniverseError(f"Coinalyze columns differ on page {page_no}; refusing mixed-schema universe")
-                if missing_required and page_missing_required != missing_required:
+                if page_no > 1 and page_missing_required != missing_required:
                     raise IncompleteUniverseError(f"Coinalyze required columns differ on page {page_no}; refusing mixed-schema universe")
                 pages_loaded += 1
                 headers = page_headers

@@ -43,7 +43,9 @@ DEFAULT_P1_CONFIG: dict[str, Any] = {
         "short_squeeze_min_short_liqs_usd": 0.0,
         "spot_accumulation_required_snapshots": 3,
         "snapshot_interval_hours": 4.0,
-        # SHORT E keeps its original strict spacing tolerance.
+        # SHORT E sequence validation may accept each 4h observation interval
+        # up to 10m late. Store.snapshot_due() still requires the full 4h;
+        # this tolerance never permits an early or overlapping snapshot.
         "snapshot_interval_tolerance_minutes": 10,
         # LONG B spot-accumulation snapshots can arrive late on Actions;
         # this tolerance is one-sided and never allows early/overlapping samples.
@@ -70,6 +72,12 @@ DEFAULT_P1_CONFIG: dict[str, Any] = {
         # A failed breakout is a short-lived event, not a level that can remain
         # valid after the market has accepted price above resistance.
         "failed_breakout_max_age_bars": 3,
+        # No empirical 0.50% stop-distance filter is enabled in production.
+        # Keep only a physical fee-drag guard: at 5 bps taker per side,
+        # 10 bps round-trip fees reach 0.50R at a 0.20% stop distance.
+        # The 0.50% hypothesis belongs in offline research/shadow tags only.
+        "min_stop_distance_pct": 0.0,
+        "max_round_trip_fee_r": 0.50,
     },
     "scanner": {
         # Five-minute diagnostics are telemetry only; P1 multi-snapshot rules
@@ -81,6 +89,12 @@ DEFAULT_P1_CONFIG: dict[str, Any] = {
         "market_context_oi_limit": 500,
         "market_context_funding_limit": 200,
         "market_context_kline_limit": 300,
+        # Lightweight hourly closed-candle archive for all Coinalyze universe
+        # symbols to enable honest future counterfactual replay.
+        "record_universe_candles_1h": True,
+        "universe_candles_retention_days": 90,
+        # Best-effort 5m fetch when a 1H bar hits both target and stop/BE.
+        "resolve_ambiguous_with_5m": True,
     },
 }
 
