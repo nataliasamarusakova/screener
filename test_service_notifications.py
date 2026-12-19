@@ -193,6 +193,7 @@ def test_scan_pipeline_dry_run_and_unchanged_snapshot_suppression(tmp_path, monk
         headers_found=[], missing_columns=[], source_url=settings.coinalyze_url,
     )
     monkeypatch.setattr(service, "fetch_table", lambda **_kwargs: scraped)
+    monkeypatch.setattr(service, "_archive_universe_candles_1h", lambda *_args, **_kwargs: 0)
     monkeypatch.setattr(service, "_technical_for_symbol", lambda *_args: {
         "binance_symbol": "ALT0USDT",
         "trend_retest_long": {"confirmed": True, "level": 1.0, "retest_open_time_ms": 1_790_000_000_000, "reason": "test fixture: closed 1H retest"},
@@ -1068,6 +1069,7 @@ def test_unchanged_coinalyze_poll_still_allows_fresh_1h_entry_processing(tmp_pat
     store = Store(settings.data_dir)
     store.record_poll("PERPETUAL", rows, polled_at=fetched_at)
     monkeypatch.setattr(service, "fetch_table", lambda **_kwargs: scraped)
+    monkeypatch.setattr(service, "_archive_universe_candles_1h", lambda *_args, **_kwargs: 0)
     monkeypatch.setattr(service, "_technical_for_symbol", lambda *_args: {})
     allowed_values = []
     monkeypatch.setattr(
@@ -1438,6 +1440,7 @@ def test_active_signal_progress_records_cumulative_mfe_mae_and_unknown_intrabar_
         event_state="ACTIVE", direction="LONG", invalidation_level=99.0,
         pair="BTCUSDT", scenario_code="LONG_A", delivery_status="SENT",
         entry_reference=100.0, entry_reference_time_ms=1_790_000_000_000,
+                               signal_opened_at_ms=1_790_000_000_000,
         entry_reference_1h_open_time_ms=1_789_996_400_000,
         entry_reference_type="BINANCE_FUTURES_LAST_CLOSED_1H_CLOSE",
         strategy_version="1.1.0-p0",
@@ -1490,7 +1493,10 @@ def test_market_context_does_not_promote_stale_oi_or_spot_flow_to_current_featur
             ]
 
         def fetch_funding_rate_history(self, symbol, *, limit):
-            return []
+            return [{
+                "symbol": symbol, "fundingTime": now_ms - 8 * 60 * 60_000,
+                "fundingRate": "0.0001", "markPrice": "1.0", "rateType": "Regular",
+            }]
 
     class SpotClient:
         def resolve_symbol(self, symbol):
@@ -1499,7 +1505,7 @@ def test_market_context_does_not_promote_stale_oi_or_spot_flow_to_current_featur
                 quote_asset="USDT", base_multiplier=1.0,
             )
 
-        def fetch_candles(self, symbol, interval, *, limit):
+        def fetch_candles(self, symbol, interval, *, limit, start_time_ms=None, end_time_ms=None):
             last_open = (now_ms // 300_000) * 300_000 - 25 * 60_000
             return [
                 Candle(
@@ -1531,8 +1537,15 @@ def test_market_context_does_not_promote_stale_oi_or_spot_flow_to_current_featur
     assert context["oi_history_status"] == "STALE"
     assert context["oi_change_base_1h_pct"] is None
     assert context["oi_change_usd_1h_pct"] is None
-    assert context["spot_status"] == "STALE"
+    # The last Spot candle is only 25m old: the target-hour series is
+    # incomplete (DATA_GAP), not a stale feed (>70m).
+    assert context["spot_status"] == "DATA_GAP"
+    assert context["spot_flow_status"] == "DATA_GAP"
     assert context["spot_flow_1h"] is None
+    assert context["funding_events"] == [{
+        "symbol": "ALTUSDT", "fundingTime": now_ms - 8 * 60 * 60_000,
+        "fundingRate": "0.0001", "markPrice": "1.0", "rateType": "Regular",
+    }]
 
 
 def test_global_missing_required_columns_do_not_disable_other_scenarios():
@@ -1585,12 +1598,12 @@ def test_market_context_populates_futures_and_spot_flow_and_reports_full_coverag
                 quote_asset="USDT", base_multiplier=1.0,
             )
 
-        def fetch_candles(self, symbol, interval, *, limit):
+        def fetch_candles(self, symbol, interval, *, limit, start_time_ms=None, end_time_ms=None):
             assert symbol == "PUMPUSDT"
             return [
                 Candle(
-                    open_time_ms=five_minute_floor - (12 - index) * 5 * 60_000,
-                    close_time_ms=five_minute_floor - (12 - index) * 5 * 60_000 + 299_999,
+                    open_time_ms=hour_floor - 3_600_000 + index * 5 * 60_000,
+                    close_time_ms=hour_floor - 3_600_000 + index * 5 * 60_000 + 299_999,
                     open=1.0, high=1.1, low=0.9, close=1.0,
                     volume=100.0, quote_volume=100.0, trades=10,
                     taker_buy_base_volume=60.0, taker_buy_quote_volume=60.0,
@@ -1661,6 +1674,7 @@ def test_shadow_exit_models_catch_up_each_closed_candle_and_apply_fee_estimates(
         invalidation_level=99.0, pair="ETHUSDT", scenario_code="LONG_A",
         delivery_status="SENT", entry_reference=100.0,
         entry_reference_time_ms=entry_close_ms,
+        signal_opened_at_ms=entry_close_ms,
         entry_reference_1h_open_time_ms=entry_close_ms - 3_600_000,
         entry_reference_type="BINANCE_FUTURES_LAST_CLOSED_1H_CLOSE",
         strategy_version="1.1.1-p3-shadow-clean",
@@ -1754,6 +1768,7 @@ def test_shadow_exit_models_mark_same_candle_target_stop_conflict_ambiguous(tmp_
         invalidation_level=99.0, pair="BTCUSDT", scenario_code="LONG_A",
         delivery_status="SENT", entry_reference=100.0,
         entry_reference_time_ms=entry_close_ms,
+        signal_opened_at_ms=entry_close_ms,
         entry_reference_1h_open_time_ms=entry_close_ms - 3_600_000,
         entry_reference_type="BINANCE_FUTURES_LAST_CLOSED_1H_CLOSE",
         strategy_version="1.1.1-p3-shadow-clean",
@@ -1904,6 +1919,7 @@ def test_shadow_fee_assumptions_are_frozen_when_signal_opens(tmp_path):
         invalidation_level=99.0, pair="SOLUSDT", scenario_code="LONG_A",
         delivery_status="SENT", entry_reference=100.0,
         entry_reference_time_ms=entry_close_ms,
+        signal_opened_at_ms=entry_close_ms,
         entry_reference_1h_open_time_ms=entry_close_ms - 3_600_000,
         entry_reference_type="BINANCE_FUTURES_LAST_CLOSED_1H_CLOSE",
         strategy_version="1.1.1-p3-shadow-clean",
@@ -1964,6 +1980,7 @@ def test_shadow_progress_refuses_signal_without_frozen_execution_snapshot(tmp_pa
         invalidation_level=99.0, pair="BTCUSDT", scenario_code="LONG_A",
         delivery_status="SENT", entry_reference=100.0,
         entry_reference_time_ms=entry_time,
+        signal_opened_at_ms=entry_time,
         entry_reference_1h_open_time_ms=entry_time - 3_600_000,
         entry_reference_type="BINANCE_FUTURES_LAST_CLOSED_1H_CLOSE",
         strategy_version="1.1.1-p3-shadow-clean",
@@ -1995,6 +2012,7 @@ def test_short_signal_progress_uses_linear_entry_denominator_for_mfe_mae(tmp_pat
         invalidation_level=101.0, pair="BTCUSDT", scenario_code="SHORT_A",
         delivery_status="SENT", entry_reference=100.0,
         entry_reference_time_ms=1_790_000_000_000,
+        signal_opened_at_ms=1_790_000_000_000,
         entry_reference_1h_open_time_ms=1_789_996_400_000,
         entry_reference_type="BINANCE_FUTURES_LAST_CLOSED_1H_CLOSE",
         strategy_version="1.1.0-p0", shadow_maker_fee_bps=2.0,
@@ -2100,3 +2118,920 @@ def test_technical_for_symbol_passes_retest_max_age_to_long_and_short(monkeypatc
     assert [side for side, _ in seen] == ["LONG", "SHORT"]
     assert all(call["retest_lookback"] == 8 for _, call in seen)
     assert all(call["retest_max_age_bars"] == 3 for _, call in seen)
+
+
+def test_close_stop_shadow_models_ignore_wick_sweep_and_fill_at_1h_close(tmp_path):
+    from screener.models import Candle
+    from screener.service import _record_signal_progress
+    from screener.storage import Store
+
+    store = Store(tmp_path / "close-stop")
+    entry_close_ms = 1_790_000_000_000
+    store.record_notification(
+        "SOLUSDT_PERP.A|LONG A|closestop", recipient_key="recipient",
+        contract_type="PERPETUAL", event_group="SOLUSDT_PERP.A|LONG A",
+        fingerprint="cs-fp", event_state="ACTIVE", direction="LONG",
+        invalidation_level=99.0, pair="SOLUSDT", scenario_code="LONG A",
+        delivery_status="SENT", entry_reference=100.0,
+        entry_reference_time_ms=entry_close_ms,
+        signal_opened_at_ms=entry_close_ms,
+        entry_reference_1h_open_time_ms=entry_close_ms - 3_600_000,
+        entry_reference_type="BINANCE_FUTURES_LAST_CLOSED_1H_CLOSE",
+        strategy_version="1.1.4",
+        shadow_maker_fee_bps=2.0, shadow_taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        shadow_notional_usd=1_000.0,
+    )
+    active = store.active_notification_states(recipient_keys=["recipient"], contract_type="PERPETUAL")
+    # Bar 1 sweeps below 99.0 wick but closes at 99.5 (still valid on 1H close!).
+    bar1 = Candle(
+        open_time_ms=entry_close_ms + 1, close_time_ms=entry_close_ms + 3_600_000,
+        open=100.1, high=100.4, low=98.8, close=99.5,
+        volume=100.0, quote_volume=10_000.0, trades=10,
+    )
+    # Bar 2 rallies to hit 1.5R TP (101.5).
+    bar2 = Candle(
+        open_time_ms=bar1.open_time_ms + 3_600_000, close_time_ms=bar1.close_time_ms + 3_600_000,
+        open=99.5, high=101.7, low=99.4, close=101.4,
+        volume=100.0, quote_volume=10_000.0, trades=10,
+    )
+    assert _record_signal_progress(store, active, {"SOLUSDT": [bar1, bar2]}) == 2
+
+    sid = store.signal_outcomes()[0]["signal_id"]
+    wick_15 = store.latest_signal_outcome(sid, outcome_event="SHADOW_EXIT_PROGRESS", exit_model_version="FIXED_TP_1_5R_STOP_1R_V1")
+    close_15 = store.latest_signal_outcome(sid, outcome_event="SHADOW_EXIT_PROGRESS", exit_model_version="FIXED_TP_1_5R_CLOSE_STOP_1R_V1")
+    assert wick_15["exit_status"] == "STOP_HIT"
+    assert wick_15["data_quality"]["stop_trigger_mode"] == "WICK_TOUCH"
+    assert close_15["exit_status"] == "TARGET_HIT"
+    assert close_15["gross_r"] == pytest.approx(1.5)
+    assert close_15["data_quality"]["stop_trigger_mode"] == "CLOSE_BREACH"
+
+    # First SIGNAL_PROGRESS bar captures entry-to-next-open slippage telemetry.
+    first_prog = [
+        item for item in store.signal_outcomes()
+        if item["signal_id"] == sid and item["outcome_event"] == "SIGNAL_PROGRESS"
+    ][0]
+    assert first_prog["next_bar_open"] == pytest.approx(100.1)
+    assert first_prog["entry_to_next_open_slippage_bps"] == pytest.approx(10.0)
+
+
+def test_close_stop_fills_at_close_price_capturing_overshoot_beyond_1r(tmp_path):
+    from screener.models import Candle
+    from screener.service import _record_signal_progress
+    from screener.storage import Store
+
+    store = Store(tmp_path / "close-overshoot")
+    entry_close_ms = 1_790_000_000_000
+    store.record_notification(
+        "AVAXUSDT_PERP.A|LONG A|overshoot", recipient_key="recipient",
+        contract_type="PERPETUAL", event_group="AVAXUSDT_PERP.A|LONG A",
+        fingerprint="os-fp", event_state="ACTIVE", direction="LONG",
+        invalidation_level=99.0, pair="AVAXUSDT", scenario_code="LONG A",
+        delivery_status="SENT", entry_reference=100.0,
+        entry_reference_time_ms=entry_close_ms,
+        signal_opened_at_ms=entry_close_ms,
+        entry_reference_1h_open_time_ms=entry_close_ms - 3_600_000,
+        entry_reference_type="BINANCE_FUTURES_LAST_CLOSED_1H_CLOSE",
+        strategy_version="1.1.4",
+        shadow_maker_fee_bps=2.0, shadow_taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        shadow_notional_usd=1_000.0,
+    )
+    active = store.active_notification_states(recipient_keys=["recipient"], contract_type="PERPETUAL")
+    dump = Candle(
+        open_time_ms=entry_close_ms + 1, close_time_ms=entry_close_ms + 3_600_000,
+        open=100.0, high=100.1, low=97.0, close=97.5,
+        volume=100.0, quote_volume=10_000.0, trades=10,
+    )
+    _record_signal_progress(store, active, {"AVAXUSDT": [dump]})
+    sid = store.signal_outcomes()[0]["signal_id"]
+    close_15 = store.latest_signal_outcome(sid, outcome_event="SHADOW_EXIT_PROGRESS", exit_model_version="FIXED_TP_1_5R_CLOSE_STOP_1R_V1")
+    assert close_15["exit_status"] == "STOP_HIT"
+    assert close_15["gross_r"] == pytest.approx(-2.5)
+    assert close_15["net_r"] < -2.5
+
+
+def test_partial_v2_reaches_terminal_tp2_and_v1_records_conservative_floor_on_ambiguous_tp_be(tmp_path):
+    from screener.models import Candle
+    from screener.service import _record_signal_progress
+    from screener.storage import Store
+
+    store = Store(tmp_path / "partial-v2")
+    entry_close_ms = 1_790_000_000_000
+    store.record_notification(
+        "ETHUSDT_PERP.A|LONG A|pv2", recipient_key="recipient",
+        contract_type="PERPETUAL", event_group="ETHUSDT_PERP.A|LONG A",
+        fingerprint="pv2-fp", event_state="ACTIVE", direction="LONG",
+        invalidation_level=99.0, pair="ETHUSDT", scenario_code="LONG A",
+        delivery_status="SENT", entry_reference=100.0,
+        entry_reference_time_ms=entry_close_ms,
+        signal_opened_at_ms=entry_close_ms,
+        entry_reference_1h_open_time_ms=entry_close_ms - 3_600_000,
+        entry_reference_type="BINANCE_FUTURES_LAST_CLOSED_1H_CLOSE",
+        strategy_version="1.1.4",
+        shadow_maker_fee_bps=2.0, shadow_taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        shadow_notional_usd=1_000.0,
+    )
+    active = store.active_notification_states(recipient_keys=["recipient"], contract_type="PERPETUAL")
+    bar1 = Candle(
+        open_time_ms=entry_close_ms + 1, close_time_ms=entry_close_ms + 3_600_000,
+        open=100.0, high=101.8, low=100.1, close=101.6,
+        volume=100.0, quote_volume=10_000.0, trades=10,
+    )
+    bar2 = Candle(
+        open_time_ms=bar1.open_time_ms + 3_600_000, close_time_ms=bar1.close_time_ms + 3_600_000,
+        open=101.6, high=103.2, low=101.2, close=103.0,
+        volume=100.0, quote_volume=10_000.0, trades=10,
+    )
+    _record_signal_progress(store, active, {"ETHUSDT": [bar1, bar2]})
+    sid = store.signal_outcomes()[0]["signal_id"]
+    pv1 = store.latest_signal_outcome(sid, outcome_event="SHADOW_EXIT_PROGRESS", exit_model_version="PARTIAL_50_TP_1_5R_BE_V1")
+    pv2 = store.latest_signal_outcome(sid, outcome_event="SHADOW_EXIT_PROGRESS", exit_model_version="PARTIAL_50_TP_1_5R_BE_TP_3R_V2")
+    assert pv1["exit_status"] == "PARTIAL_TP1_5R_BE_ACTIVE"
+    assert pv1["conservative_floor_net_r"] == pytest.approx(0.649625)
+    assert pv2["exit_status"] == "TARGET_2_HIT"
+    assert pv2["terminal"] is True
+    assert pv2["gross_r"] == pytest.approx(2.25)
+
+    # Separate signal with TP1 and BE on same bar (no initial stop touch).
+    store.record_notification(
+        "LINKUSDT_PERP.A|LONG A|tpbe", recipient_key="recipient",
+        contract_type="PERPETUAL", event_group="LINKUSDT_PERP.A|LONG A",
+        fingerprint="tpbe-fp", event_state="ACTIVE", direction="LONG",
+        invalidation_level=99.0, pair="LINKUSDT", scenario_code="LONG A",
+        delivery_status="SENT", entry_reference=100.0,
+        entry_reference_time_ms=entry_close_ms,
+        signal_opened_at_ms=entry_close_ms,
+        entry_reference_1h_open_time_ms=entry_close_ms - 3_600_000,
+        entry_reference_type="BINANCE_FUTURES_LAST_CLOSED_1H_CLOSE",
+        strategy_version="1.1.4",
+        shadow_maker_fee_bps=2.0, shadow_taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        shadow_notional_usd=1_000.0,
+    )
+    active2 = [a for a in store.active_notification_states(recipient_keys=["recipient"], contract_type="PERPETUAL") if a["pair"] == "LINKUSDT"]
+    tp_be_bar = Candle(
+        open_time_ms=entry_close_ms + 1, close_time_ms=entry_close_ms + 3_600_000,
+        open=100.0, high=101.6, low=99.9, close=100.2,
+        volume=100.0, quote_volume=10_000.0, trades=10,
+    )
+    _record_signal_progress(store, active2, {"LINKUSDT": [tp_be_bar]})
+    sid2 = next(o["signal_id"] for o in store.signal_outcomes() if o.get("symbol") == "LINKUSDT")
+    amb = store.latest_signal_outcome(sid2, outcome_event="SHADOW_EXIT_PROGRESS", exit_model_version="PARTIAL_50_TP_1_5R_BE_V1")
+    assert amb["exit_status"] == "AMBIGUOUS_TP_AND_BE_SAME_1H_BAR"
+    assert amb["net_r"] is None
+    assert amb["conservative_floor_net_r"] == pytest.approx(0.649625)
+
+
+def test_stop_distance_guard_blocks_micro_stop_and_allows_normal_stop():
+    from types import SimpleNamespace
+    from screener.service import _stop_distance_ok
+
+    settings = SimpleNamespace(
+        maker_fee_bps=2.0, taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        p1={"structure": {"min_stop_distance_pct": 0.0, "max_round_trip_fee_r": 0.50}},
+    )
+    micro = ScenarioResult(
+        symbol="XAUT", name="XAUT", scenario="LONG A — Trend Continuation",
+        direction="LONG", checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={"last_closed_1h": {"close": 100.0}, "trend_retest_long": {"level": 99.94}},
+    )
+    normal = ScenarioResult(
+        symbol="BTC", name="BTC", scenario="LONG A — Trend Continuation",
+        direction="LONG", checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={"last_closed_1h": {"close": 100.0}, "trend_retest_long": {"level": 98.80}},
+    )
+    ok_micro, rp_micro, fee_micro = _stop_distance_ok(micro, settings)
+    ok_norm, rp_norm, fee_norm = _stop_distance_ok(normal, settings)
+    assert ok_micro is False and rp_micro == pytest.approx(0.06) and fee_micro > 0.50
+    assert ok_norm is True and rp_norm == pytest.approx(1.2) and fee_norm < 0.10
+
+    # The historical MONUSDT 0.3995% stop is not rejected by an arbitrary
+    # 0.50% floor; only actual fee drag is evaluated.
+    mon = ScenarioResult(
+        symbol="MON", name="MON", scenario="LONG A — Trend Continuation",
+        direction="LONG", checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={"last_closed_1h": {"close": 0.00751}, "trend_retest_long": {"level": 0.00748}},
+    )
+    ok_mon, rp_mon, fee_mon = _stop_distance_ok(mon, settings)
+    assert ok_mon is True and rp_mon == pytest.approx(0.3994673768) and fee_mon < 0.50
+
+
+def test_5m_intrabar_disambiguation_resolves_wick_exits_and_caches_complete_hour(tmp_path):
+    from screener.models import Candle
+    from screener.service import _record_signal_progress
+    from screener.storage import Store
+
+    store = Store(tmp_path / "probe-5m")
+    entry_close_ms = (1_790_000_000_000 // 3_600_000) * 3_600_000 + 3_599_999
+    store.record_notification(
+        "NEARUSDT_PERP.A|SHORT A|5mprobe", recipient_key="recipient",
+        contract_type="PERPETUAL", event_group="NEARUSDT_PERP.A|SHORT A",
+        fingerprint="5m-fp", event_state="ACTIVE", direction="SHORT",
+        invalidation_level=101.0, pair="NEARUSDT", scenario_code="SHORT A",
+        delivery_status="SENT", entry_reference=100.0,
+        entry_reference_time_ms=entry_close_ms,
+        signal_opened_at_ms=entry_close_ms,
+        entry_reference_1h_open_time_ms=entry_close_ms - 3_600_000,
+        entry_reference_type="BINANCE_FUTURES_LAST_CLOSED_1H_CLOSE",
+        strategy_version="1.1.4",
+        shadow_maker_fee_bps=2.0, shadow_taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        shadow_notional_usd=1_000.0,
+    )
+    active = store.active_notification_states(recipient_keys=["recipient"], contract_type="PERPETUAL")
+    bar_1h = Candle(
+        open_time_ms=entry_close_ms + 1, close_time_ms=entry_close_ms + 3_600_000,
+        open=100.0, high=101.5, low=97.8, close=100.2,
+        volume=100.0, quote_volume=10_000.0, trades=10,
+    )
+    calls = []
+
+    class FakeBinance:
+        def fetch_candles(self, symbol, interval, limit=24, *, start_time_ms=None, end_time_ms=None, min_candles=20, allow_stale=False):
+            calls.append((symbol, interval, start_time_ms, end_time_ms, min_candles))
+            # The first 5m bar reaches TP without reaching break-even; the
+            # second bar subsequently retraces through break-even/stop.
+            bars = [
+                Candle(start_time_ms, start_time_ms + 299_999, 100.0, 99.9, 97.8, 98.2, 10, 1000, 1),
+                Candle(start_time_ms + 300_000, start_time_ms + 599_999, 98.2, 101.5, 98.1, 100.2, 10, 1000, 1),
+            ]
+            for index in range(2, 12):
+                opened = start_time_ms + index * 300_000
+                bars.append(Candle(opened, opened + 299_999, 100.0, 100.1, 99.9, 100.0, 10, 1000, 1))
+            return bars
+
+    _record_signal_progress(
+        store, active, {"NEARUSDT": [bar_1h]},
+        binance_client=FakeBinance(), resolve_ambiguous_with_5m=True,
+    )
+    sid = store.signal_outcomes()[0]["signal_id"]
+    r15 = store.latest_signal_outcome(sid, outcome_event="SHADOW_EXIT_PROGRESS", exit_model_version="FIXED_TP_1_5R_STOP_1R_V1")
+    pv1 = store.latest_signal_outcome(sid, outcome_event="SHADOW_EXIT_PROGRESS", exit_model_version="PARTIAL_50_TP_1_5R_BE_V1")
+    assert r15["exit_status"] == "TARGET_HIT"
+    assert r15["intrabar_5m_resolution"] == "TARGET_FIRST"
+    assert r15["intrabar_5m_bar_count"] == 12
+    assert pv1["exit_status"] == "BREAKEVEN_STOP_HIT"
+    assert pv1["intrabar_5m_resolution"] == "BE_AFTER_TP"
+    # The twelve 5m bars are fetched once and reused across all exit models.
+    assert len(calls) == 1
+    assert all(call[1] == "5m" and call[4] == 12 for call in calls)
+
+
+def test_archive_universe_candles_1h_reuses_cached_and_deduplicates_non_candidates(tmp_path):
+    from datetime import datetime, timezone
+    from screener.models import Candle
+    from screener.service import _archive_universe_candles_1h
+    from screener.storage import Store
+
+    store = Store(tmp_path / "uni-candles")
+    as_of = datetime(2026, 12, 18, 12, 5, 0, tzinfo=timezone.utc)
+    open_ms = int(datetime(2026, 12, 18, 11, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    close_ms = open_ms + 3_600_000 - 1
+    c_btc = Candle(open_ms, close_ms, 47000, 47200, 46900, 47100, 100, 4_700_000, 50, 50, 2_350_000)
+    c_eth = Candle(open_ms, close_ms, 2500, 2520, 2490, 2510, 200, 500_000, 50, 100, 250_000)
+    enriched, _ = analyze_universe([
+        MarketRow(symbol="BTC", name="BTC", oi_usd=1e9, volume24_usd=1e9, market_cap_usd=1e11),
+        MarketRow(symbol="ETH", name="ETH", oi_usd=1e7, volume24_usd=1e7, market_cap_usd=1e10),
+    ], {"thresholds": {}})
+    fetches = []
+
+    class FakeBinance:
+        def resolve_symbol(self, sym):
+            return sym + "USDT"
+
+        def fetch_candles(self, sym, interval, limit=25, *, min_candles=20):
+            fetches.append((sym, interval, limit, min_candles))
+            return [c_eth]
+
+    first = _archive_universe_candles_1h(
+        store, FakeBinance(), enriched,
+        {"BTC": [c_btc]}, {"BTC": {"binance_symbol": "BTCUSDT"}},
+        as_of=as_of,
+    )
+    second = _archive_universe_candles_1h(
+        store, FakeBinance(), enriched,
+        {"BTC": [c_btc]}, {"BTC": {"binance_symbol": "BTCUSDT"}},
+        as_of=as_of,
+    )
+    assert first == 2
+    assert second == 0
+    assert fetches == [("ETHUSDT", "1h", 5, 1)]
+    stored = store.universe_candles_1h()
+    assert [(r["symbol"], r["quality_clean"]) for r in stored] == [
+        ("BTCUSDT", True), ("ETHUSDT", False),
+    ]
+
+
+def test_signal_warnings_flags_tight_stop_fee_drag():
+    from screener.telegram import _signal_warnings
+
+    market = MarketRow(symbol="XAUTUSDT_PERP", name="XAUT", price=100.0)
+    enriched, _ = analyze_universe([market], {"thresholds": {}})
+    result = ScenarioResult(
+        symbol=market.symbol, name=market.name, scenario="LONG A — Trend Continuation",
+        direction="LONG", checks=[Check("P1", True, "pass", "rule")],
+        quality_flags=[], status="CONFIRMED_SIGNAL",
+    )
+    warnings = _signal_warnings(
+        result, enriched[0],
+        {"last_closed_1h": {"close": 100.0}, "trend_retest_long": {"level": 99.6}},
+    )
+    assert any("Узкий стоп" in w for w in warnings)
+
+
+def test_signal_progress_excludes_hourly_candles_opened_before_notification(tmp_path):
+    from screener.models import Candle
+    from screener.service import _record_signal_progress
+    from screener.storage import Store
+
+    store = Store(tmp_path / "post-notification-window")
+    entry_close_ms = 1_790_000_000_000
+    opened_at_ms = entry_close_ms + 3_600_000 + 30_000
+    store.record_notification(
+        "BTCUSDT_PERP.A|LONG A|post-send", recipient_key="recipient",
+        contract_type="PERPETUAL", event_group="BTCUSDT_PERP.A|LONG A",
+        fingerprint="post-send-fp", event_state="ACTIVE", direction="LONG",
+        invalidation_level=99.0, pair="BTCUSDT", scenario_code="LONG_A",
+        delivery_status="SENT", entry_reference=100.0,
+        entry_reference_time_ms=entry_close_ms,
+        entry_reference_1h_open_time_ms=entry_close_ms - 3_600_000,
+        entry_reference_type="BINANCE_FUTURES_LAST_CLOSED_1H_CLOSE",
+        signal_opened_at_ms=opened_at_ms,
+        shadow_maker_fee_bps=2.0, shadow_taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        shadow_notional_usd=1_000.0,
+    )
+    active = store.active_notification_states(recipient_keys=["recipient"], contract_type="PERPETUAL")
+    before_send = Candle(
+        entry_close_ms + 3_600_000, entry_close_ms + 7_199_999,
+        100.0, 110.0, 90.0, 105.0, 100.0, 10_000.0, 10,
+    )
+    after_send = Candle(
+        entry_close_ms + 7_200_000, entry_close_ms + 10_799_999,
+        100.0, 103.0, 98.0, 101.0, 100.0, 10_000.0, 10,
+    )
+
+    assert _record_signal_progress(store, active, {"BTCUSDT": [before_send, after_send]}) == 1
+    signal_id = store.signal_outcomes()[0]["signal_id"]
+    progress = store.latest_signal_outcome(signal_id, outcome_event="SIGNAL_PROGRESS")
+    assert progress["as_of_1h_open_time_ms"] == after_send.open_time_ms
+    assert progress["mfe_pct"] == pytest.approx(3.0)
+    assert progress["mae_pct"] == pytest.approx(-2.0)
+    assert progress["data_quality"]["pre_signal_1h_bars_excluded"] is True
+    assert progress["data_quality"]["measurement_start_at_ms"] == opened_at_ms
+
+
+def test_confirmed_signal_is_suppressed_when_current_market_price_crossed_invalidation(monkeypatch, tmp_path):
+    from datetime import datetime, timezone
+    import screener.service as service
+    from screener.models import Check, MarketRow, ScenarioResult
+    from screener.metrics import analyze_universe
+    from screener.storage import Store
+
+    market = MarketRow(symbol="BTCUSDT_PERP.A", name="Bitcoin", price=100.0)
+    rows, _ = analyze_universe([market], {"thresholds": {}})
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    hour_open = (now_ms // 3_600_000) * 3_600_000 - 3_600_000
+    result = ScenarioResult(
+        symbol=market.symbol, name=market.name, scenario="LONG A — Trend Continuation",
+        direction="LONG", checks=[Check(f"P1 {i}", True, "pass", "required") for i in range(6)],
+        quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={
+            "binance_symbol": "BTCUSDT",
+            "trend_retest_long": {"confirmed": True, "level": 99.0, "retest_open_time_ms": hour_open - 3_600_000},
+            "last_closed_1h": {
+                "open_time_ms": hour_open, "close_time_ms": hour_open + 3_599_999,
+                "open": 100.0, "high": 101.0, "low": 98.0, "close": 100.0,
+            },
+        },
+    )
+
+    class NoSendTelegram:
+        def __init__(self, *_args):
+            self.configured = True
+            self.chat_ids = ["chat"]
+
+        def send(self, *_args, **_kwargs):
+            raise AssertionError("Signal crossed invalidation and must not be sent")
+
+    monkeypatch.setattr(service, "TelegramClient", NoSendTelegram)
+    settings = SimpleNamespace(
+        telegram_bot_token="token", telegram_chat_ids=["chat"], maker_fee_bps=2.0,
+        taker_fee_bps=5.0, shadow_entry_execution_type="TAKER",
+        shadow_exit_execution_type="TAKER", shadow_notional_usd=1_000.0,
+    )
+    class CrossedBinanceQuote:
+        def fetch_book_ticker(self, _symbol):
+            return {
+                "best_bid": 98.8, "best_ask": 98.9,
+                "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
+                "source": "BINANCE_USDM_BOOK_TICKER",
+            }
+
+    outcomes = service._collect_notifications(
+        [result], rows, settings, Store(tmp_path / "crossed-stop"), True, False,
+        binance_client=CrossedBinanceQuote(),
+    )
+    assert len(outcomes) == 1
+    assert outcomes[0]["suppressed"] is True
+    assert outcomes[0]["reason"] == "PRE_SEND_PRICE_GUARD"
+
+
+def test_signal_entry_metadata_prefers_directional_binance_quote_over_stale_hour_close():
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from screener.models import ScenarioResult
+    from screener.service import _signal_entry_metadata
+
+    fetched_at = datetime.now(timezone.utc)
+    quote_ms = int(fetched_at.timestamp() * 1000)
+    result = ScenarioResult(
+        symbol="BTCUSDT_PERP.A", name="Bitcoin", scenario="LONG A",
+        direction="LONG", checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={
+            "last_closed_1h": {
+                "open_time_ms": quote_ms - 3_600_000,
+                "close_time_ms": quote_ms - 1,
+                "close": 100.0,
+            },
+            "pre_send_market_price": 101.2,
+            "pre_send_market_price_source": "BINANCE_BEST_ASK",
+            "pre_send_market_price_at_ms": quote_ms,
+        },
+    )
+    settings = SimpleNamespace(
+        maker_fee_bps=2.0, taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        shadow_notional_usd=1_000.0,
+    )
+
+    metadata = _signal_entry_metadata(result, settings, fetched_at=fetched_at)
+    assert metadata["entry_reference"] == pytest.approx(101.2)
+    assert metadata["entry_reference_time_ms"] == quote_ms
+    assert metadata["entry_reference_type"] == "BINANCE_USDM_BEST_ASK_QUOTE_AT_SIGNAL"
+    assert metadata["pre_send_market_price_source"] == "BINANCE_BEST_ASK"
+    assert metadata["signal_opened_at_ms"] >= quote_ms
+
+
+def test_5m_resolver_distinguishes_tp2_before_be_from_same_5m_collision():
+    from screener.models import Candle
+    from screener.service import _resolve_ambiguous_bar_with_5m
+
+    hour_open = (1_790_000_000_000 // 3_600_000) * 3_600_000
+    hour = Candle(
+        hour_open, hour_open + 3_599_999, 100.0, 103.0, 96.0, 100.0,
+        100.0, 10_000.0, 10,
+    )
+
+    class FakeBinance:
+        def __init__(self, collide: bool):
+            self.collide = collide
+
+        def fetch_candles(self, _symbol, _interval, **kwargs):
+            start = kwargs["start_time_ms"]
+            first_high = 100.1 if self.collide else 99.9
+            bars = [Candle(start, start + 299_999, 100.0, first_high, 96.8, 97.0, 10, 1000, 1)]
+            for index in range(1, 12):
+                opened = start + index * 300_000
+                bars.append(Candle(opened, opened + 299_999, 97.0, 97.1, 96.9, 97.0, 10, 1000, 1))
+            return bars
+
+    # For SHORT: TP1=98.5 and TP2=97 are reached before the later break-even retrace.
+    assert _resolve_ambiguous_bar_with_5m(
+        FakeBinance(False), "BTCUSDT", hour, "SHORT",
+        target=98.5, target_2=97.0, stop=101.0, be_level=100.0,
+    ) == ("TARGET_2_FIRST", 12)
+    assert _resolve_ambiguous_bar_with_5m(
+        FakeBinance(True), "BTCUSDT", hour, "SHORT",
+        target=98.5, target_2=97.0, stop=101.0, be_level=100.0,
+    ) == ("STILL_AMBIGUOUS_TP2_BE", 12)
+
+
+def test_clean_start_progress_rejects_signal_without_notification_open_timestamp(tmp_path):
+    from screener.models import Candle
+    from screener.service import _record_signal_progress
+    from screener.storage import Store
+
+    store = Store(tmp_path / "missing-open-timestamp")
+    entry_time = 1_790_000_000_000
+    store.record_notification(
+        "BTCUSDT_PERP.A|LONG A|missing-open-time", recipient_key="recipient",
+        contract_type="PERPETUAL", event_group="BTCUSDT_PERP.A|LONG A",
+        fingerprint="missing-open-time-fp", event_state="ACTIVE", direction="LONG",
+        invalidation_level=99.0, pair="BTCUSDT", scenario_code="LONG_A",
+        delivery_status="SENT", entry_reference=100.0,
+        entry_reference_time_ms=entry_time,
+        entry_reference_1h_open_time_ms=entry_time - 3_600_000,
+        entry_reference_type="BINANCE_FUTURES_LAST_CLOSED_1H_CLOSE",
+        shadow_maker_fee_bps=2.0, shadow_taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        shadow_notional_usd=1_000.0,
+    )
+    active = store.active_notification_states(recipient_keys=["recipient"], contract_type="PERPETUAL")
+    candle = Candle(
+        open_time_ms=entry_time + 1, close_time_ms=entry_time + 3_600_000,
+        open=100.0, high=101.6, low=100.1, close=101.5,
+        volume=100.0, quote_volume=10_000.0, trades=10,
+    )
+
+    with pytest.raises(ValueError, match="missing signal_opened_at_ms"):
+        _record_signal_progress(store, active, {"BTCUSDT": [candle]})
+
+    assert not any(item["outcome_event"] == "SIGNAL_PROGRESS" for item in store.signal_outcomes())
+    assert not any(item["outcome_event"] == "SHADOW_EXIT_PROGRESS" for item in store.signal_outcomes())
+
+
+def test_signal_progress_reconstructs_post_notification_part_of_first_hour(tmp_path):
+    """A signal opened mid-hour must include the remaining closed 5m path."""
+    from datetime import datetime, timezone
+    from screener.models import Candle
+    from screener.service import _record_signal_progress
+    from screener.storage import Store
+
+    store = Store(tmp_path / "partial-first-hour")
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    hour_open = (now_ms // 3_600_000 - 2) * 3_600_000
+    opened_at = hour_open + 12 * 60_000 + 10_000
+    entry_time = hour_open + 10 * 60_000
+    store.record_notification(
+        "BTCUSDT_PERP.A|LONG A|first-partial-hour", recipient_key="r",
+        contract_type="PERPETUAL", event_group="BTCUSDT_PERP.A|LONG A",
+        fingerprint="first-hour", event_state="ACTIVE", direction="LONG",
+        invalidation_level=99.0, pair="BTCUSDT", scenario_code="LONG A",
+        delivery_status="SENT", entry_reference=100.0,
+        entry_reference_time_ms=entry_time, signal_opened_at_ms=opened_at,
+        entry_reference_1h_open_time_ms=hour_open - 3_600_000,
+        entry_reference_type="BINANCE_USDM_BEST_ASK_QUOTE_AT_SIGNAL",
+        shadow_maker_fee_bps=2.0, shadow_taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        shadow_notional_usd=1000.0,
+    )
+    active = store.active_notification_states(recipient_keys=["r"], contract_type="PERPETUAL")
+    partial = Candle(hour_open, hour_open + 3_599_999, 100, 106, 98, 104, 100, 10000, 10)
+
+    class FakeBinance:
+        def fetch_candles(self, symbol, interval, *, limit, start_time_ms, end_time_ms, min_candles, allow_stale):
+            assert symbol == "BTCUSDT" and interval == "5m"
+            # The first 5m bar opened before notification and must be excluded.
+            bars = []
+            for index in range(9):
+                opened = hour_open + (15 + index * 5) * 60_000
+                high = 102.0 if index == 1 else 101.0
+                low = 98.5 if index == 0 else 99.0
+                bars.append(Candle(opened, opened + 299_999, 100.0, high, low, 100.5, 1, 1, 1))
+            return bars
+
+    written = _record_signal_progress(
+        store, active, {"BTCUSDT": [partial]}, binance_client=FakeBinance(),
+        resolve_ambiguous_with_5m=True,
+    )
+    assert written >= 1
+    signal_id = store.signal_outcomes()[0]["signal_id"]
+    progress = store.latest_signal_outcome(signal_id, outcome_event="SIGNAL_PROGRESS")
+    assert progress["as_of_1h_open_time_ms"] == hour_open
+    assert progress["mfe_pct"] == pytest.approx(2.0)
+    assert progress["mae_pct"] == pytest.approx(-1.5)
+    first_post_signal_bar_open = hour_open + 15 * 60_000
+    assert progress["first_touch_invalidation_at_ms"] == first_post_signal_bar_open
+    assert progress["first_touch_invalidation_time_precision"] == "WITHIN_5M_BAR_UNKNOWN"
+    assert progress["data_quality"]["path_resolution"] == "5M_POST_SIGNAL"
+    shadow = store.latest_signal_outcome(
+        signal_id, outcome_event="SHADOW_EXIT_PROGRESS",
+        exit_model_version="FIXED_TP_1_5R_STOP_1R_V1",
+    )
+    assert shadow["exit_status"] == "STOP_HIT"
+    assert shadow["intrabar_5m_resolution"] == "STOP_FIRST"
+    assert shadow["data_quality"]["path_resolution"] == "5M_POST_SIGNAL"
+
+
+def test_taker_flow_allows_zero_volume_subbar_when_hourly_total_is_positive():
+    from datetime import datetime, timezone
+    from screener.models import Candle
+    from screener.service import _taker_flow_imbalance, _taker_flow_status
+
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    start = now_ms // 300_000 * 300_000 - 12 * 300_000
+    bars = [
+        Candle(start + i * 300_000, start + i * 300_000 + 299_999,
+               1, 1, 1, 1, 0 if i == 0 else 10, 0 if i == 0 else 100,
+               0 if i == 0 else 1, 0, 0 if i == 0 else 50)
+        for i in range(12)
+    ]
+    assert _taker_flow_status(bars, now_ms=now_ms, max_age_ms=70 * 60_000,
+                              expected_count=12, interval_ms=300_000) == "AVAILABLE"
+    assert _taker_flow_imbalance(bars) == pytest.approx(0.0)
+
+
+def test_signal_warning_stop_distance_uses_immutable_entry_reference_not_recipient_quote():
+    from screener.telegram import _signal_warnings
+
+    market = MarketRow(symbol="XAUTUSDT_PERP", name="XAUT", price=105.0)
+    enriched, _ = analyze_universe([market], {"thresholds": {}})
+    result = ScenarioResult(
+        symbol=market.symbol, name=market.name, scenario="LONG A — Trend Continuation",
+        direction="LONG", checks=[Check("P1", True, "pass", "rule")],
+        quality_flags=[], status="CONFIRMED_SIGNAL",
+    )
+    warnings = _signal_warnings(
+        result, enriched[0], {
+            "last_closed_1h": {"close": 100.0},
+            "pre_send_market_price": 100.0,
+            "pre_send_delivery_market_price": 105.0,
+            "trend_retest_long": {"level": 99.6},
+        },
+    )
+    assert any("Узкий стоп: 0,40%" in warning for warning in warnings)
+
+
+def test_signal_progress_late_hour_send_records_no_remainder_diagnostic(tmp_path):
+    """A :58 send has zero eligible 5m bars in the same hour, not a silent loss."""
+    from datetime import datetime, timezone
+    from screener.models import Candle
+    from screener.service import _record_signal_progress
+    from screener.storage import Store
+
+    store = Store(tmp_path / "late-hour-no-remainder")
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    hour_open = (now_ms // 3_600_000 - 2) * 3_600_000
+    # The signal timestamp is exactly the inclusive final millisecond of the
+    # 1H candle; it must still be associated with that partial-hour anchor.
+    opened_at = hour_open + 3_599_999
+    entry_time = hour_open + 55 * 60_000
+    store.record_notification(
+        "BTCUSDT_PERP.A|LONG A|late-hour", recipient_key="r", contract_type="PERPETUAL",
+        event_group="BTCUSDT_PERP.A|LONG A", fingerprint="late-hour", event_state="ACTIVE",
+        direction="LONG", invalidation_level=99.0, pair="BTCUSDT", scenario_code="LONG A",
+        delivery_status="SENT", entry_reference=100.0, entry_reference_time_ms=entry_time,
+        signal_opened_at_ms=opened_at, entry_reference_1h_open_time_ms=hour_open-3_600_000,
+        entry_reference_type="BINANCE_USDM_BEST_ASK_QUOTE_AT_SIGNAL", shadow_maker_fee_bps=2.0,
+        shadow_taker_fee_bps=5.0, shadow_entry_execution_type="TAKER",
+        shadow_exit_execution_type="TAKER", shadow_notional_usd=1000.0,
+    )
+    active = store.active_notification_states(recipient_keys=["r"], contract_type="PERPETUAL")
+    partial = Candle(hour_open, hour_open+3_599_999, 100, 101, 99.5, 100.5, 10, 1000, 1)
+
+    class EmptyBinance:
+        def fetch_candles(self, *args, **kwargs):
+            assert kwargs["min_candles"] == 1
+            return []
+
+    _record_signal_progress(store, active, {"BTCUSDT": [partial]}, binance_client=EmptyBinance())
+    outcomes = store.signal_outcomes()
+    diagnostic = next(x for x in outcomes if x["outcome_event"] == "SIGNAL_PROGRESS_DIAGNOSTIC")
+    assert diagnostic["diagnostic_status"] == "NO_POST_SIGNAL_5M_REMAINDER"
+    assert diagnostic["expected_post_signal_5m_bars"] == 0
+    assert not any(x["outcome_event"] == "SIGNAL_PROGRESS" for x in outcomes)
+
+
+def test_signal_progress_partial_hour_gap_is_explicit_data_gap(tmp_path):
+    """Missing expected post-send 5m bars must be visible, not silently skipped."""
+    from datetime import datetime, timezone
+    from screener.models import Candle
+    from screener.service import _record_signal_progress
+    from screener.storage import Store
+
+    store = Store(tmp_path / "partial-hour-data-gap")
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    hour_open = (now_ms // 3_600_000 - 2) * 3_600_000
+    opened_at = hour_open + 12 * 60_000 + 10_000
+    entry_time = hour_open + 10 * 60_000
+    store.record_notification(
+        "BTCUSDT_PERP.A|LONG A|gap", recipient_key="r", contract_type="PERPETUAL",
+        event_group="BTCUSDT_PERP.A|LONG A", fingerprint="gap", event_state="ACTIVE",
+        direction="LONG", invalidation_level=99.0, pair="BTCUSDT", scenario_code="LONG A",
+        delivery_status="SENT", entry_reference=100.0, entry_reference_time_ms=entry_time,
+        signal_opened_at_ms=opened_at, entry_reference_1h_open_time_ms=hour_open-3_600_000,
+        entry_reference_type="BINANCE_USDM_BEST_ASK_QUOTE_AT_SIGNAL", shadow_maker_fee_bps=2.0,
+        shadow_taker_fee_bps=5.0, shadow_entry_execution_type="TAKER",
+        shadow_exit_execution_type="TAKER", shadow_notional_usd=1000.0,
+    )
+    active = store.active_notification_states(recipient_keys=["r"], contract_type="PERPETUAL")
+    partial = Candle(hour_open, hour_open+3_599_999, 100, 101, 99.5, 100.5, 10, 1000, 1)
+
+    class GappedBinance:
+        def fetch_candles(self, *args, **kwargs):
+            start = (opened_at // 300_000 + 1) * 300_000
+            # Only first of the nine required bars is returned.
+            return [Candle(start, start+299_999, 100, 101, 99.5, 100.5, 1, 100, 1)]
+
+    _record_signal_progress(store, active, {"BTCUSDT": [partial]}, binance_client=GappedBinance())
+    diagnostic = next(x for x in store.signal_outcomes() if x["outcome_event"] == "SIGNAL_PROGRESS_DIAGNOSTIC")
+    assert diagnostic["diagnostic_status"] == "DATA_GAP"
+    assert diagnostic["expected_post_signal_5m_bars"] == 9
+    assert not any(x["outcome_event"] == "SIGNAL_PROGRESS" for x in store.signal_outcomes())
+
+
+def test_signal_progress_missing_first_hour_anchor_is_explicit_data_gap(tmp_path):
+    from datetime import datetime, timezone
+    from screener.models import Candle
+    from screener.service import _record_signal_progress
+    from screener.storage import Store
+
+    store = Store(tmp_path / "missing-first-hour-anchor")
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    hour_open = (now_ms // 3_600_000 - 2) * 3_600_000
+    opened_at = hour_open + 20 * 60_000
+    entry_time = hour_open + 10 * 60_000
+    store.record_notification(
+        "BTCUSDT_PERP.A|LONG A|missing-hour", recipient_key="r", contract_type="PERPETUAL",
+        event_group="BTCUSDT_PERP.A|LONG A", fingerprint="missing-hour", event_state="ACTIVE",
+        direction="LONG", invalidation_level=99.0, pair="BTCUSDT", scenario_code="LONG A",
+        delivery_status="SENT", entry_reference=100.0, entry_reference_time_ms=entry_time,
+        signal_opened_at_ms=opened_at, entry_reference_1h_open_time_ms=hour_open-3_600_000,
+        entry_reference_type="BINANCE_USDM_BEST_ASK_QUOTE_AT_SIGNAL", shadow_maker_fee_bps=2.0,
+        shadow_taker_fee_bps=5.0, shadow_entry_execution_type="TAKER",
+        shadow_exit_execution_type="TAKER", shadow_notional_usd=1000.0,
+    )
+    active = store.active_notification_states(recipient_keys=["r"], contract_type="PERPETUAL")
+    # The containing hour is absent; only the next complete 1H bar is present.
+    next_hour = Candle(hour_open+3_600_000, hour_open+7_199_999, 100, 101, 99.5, 100.5, 10, 1000, 1)
+    _record_signal_progress(store, active, {"BTCUSDT": [next_hour]})
+    diagnostic = next(x for x in store.signal_outcomes() if x["outcome_event"] == "SIGNAL_PROGRESS_DIAGNOSTIC")
+    assert diagnostic["diagnostic_status"] == "DATA_GAP"
+    assert "1H candle containing" in diagnostic["diagnostic_detail"]
+
+
+def test_signal_open_telemetry_persists_descriptive_entry_and_market_context_only():
+    from datetime import datetime, timezone
+    from screener.service import _signal_open_telemetry
+
+    sent_at = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
+    anchor_ms = int(datetime(2026, 12, 19, 11, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    result = ScenarioResult(
+        symbol="BTCUSDT_PERP", name="Bitcoin", scenario="LONG B — Spot Accumulation",
+        direction="LONG", checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={
+            "last_closed_1h": {"close": 100.0, "close_time_ms": anchor_ms + 3_599_999},
+            "pre_send_market_price": 101.0,
+            "pre_send_market_price_source": "BINANCE_BEST_ASK",
+            "higher_low": {
+                "latest_low": 90.0, "latest_open_time_ms": anchor_ms,
+                "extension_atr": 1.4, "atr14": 11.0 / 1.4,
+            },
+            "market_context": {
+                "futures_flow_1h": 0.2, "spot_flow_1h": -0.1,
+                "spot_flow_window_open_time_ms": anchor_ms,
+                "futures_flow_last_closed_1h_open_time_ms": anchor_ms,
+                "spot_status": "AVAILABLE", "spot_flow_status": "AVAILABLE",
+                "oi_history_status": "AVAILABLE", "oi_latest_usd": "25000000",
+                "funding_events": [
+                    {"fundingTime": anchor_ms, "fundingRate": "0.0001", "markPrice": "100", "rateType": "Regular"}
+                ],
+            },
+        },
+    )
+    settings = SimpleNamespace(
+        maker_fee_bps=2.0, taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        shadow_notional_usd=1000.0,
+    )
+    telemetry = _signal_open_telemetry(
+        result, settings, fetched_at=sent_at,
+        active_sibling_count=2, sibling_scenarios=["LONG A", "LONG D", "LONG A"],
+    )
+    assert telemetry["extension_atr_at_sent"] == 1.4
+    assert telemetry["structure_age_minutes_at_sent"] == 60.0
+    assert telemetry["drift_r_at_sent"] == pytest.approx(1.0 / 11.0)
+    assert telemetry["spot_vs_futures_flow_conflict_1h"] is True
+    assert telemetry["spot_unavailable_at_sent"] is False
+    assert telemetry["spot_flow_incomplete_at_sent"] is False
+    assert telemetry["drift_r_price_source"] == "BINANCE_BEST_ASK"
+    assert telemetry["oi_notional_below_30m_usd_at_sent"] is True
+    assert telemetry["funding_events_at_sent"][0]["funding_time_ms"] == anchor_ms
+    assert telemetry["active_same_symbol_direction_sibling_count_at_sent"] == 2
+    assert telemetry["same_direction_sibling_scenarios_at_sent"] == ["LONG A", "LONG D"]
+
+
+def test_signal_open_telemetry_omits_drift_when_no_pre_send_price_exists():
+    from datetime import datetime, timezone
+    from screener.service import _signal_open_telemetry
+
+    result = ScenarioResult(
+        symbol="ETHUSDT_PERP", name="Ethereum", scenario="LONG A", direction="LONG",
+        checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={
+            "last_closed_1h": {"close": 100.0},
+            "trend_retest_long": {"level": 95.0, "retest_open_time_ms": 1_800_000_000_000, "extension_atr": 0.8},
+            "market_context": {"spot_status": "SPOT_UNAVAILABLE", "spot_flow_status": "SPOT_UNAVAILABLE"},
+        },
+    )
+    settings = SimpleNamespace(
+        maker_fee_bps=2.0, taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        shadow_notional_usd=1000.0,
+    )
+    telemetry = _signal_open_telemetry(
+        result, settings, fetched_at=datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc),
+    )
+    assert "drift_r_at_sent" not in telemetry
+    assert telemetry["spot_unavailable_at_sent"] is True
+    assert telemetry["spot_flow_incomplete_at_sent"] is True
+
+
+def test_persisted_signal_entry_metadata_carries_frozen_telemetry_for_recovery():
+    from screener.service import _persisted_signal_entry_metadata
+
+    frozen = {"extension_atr_at_sent": 1.2, "funding_events_at_sent": [{"funding_time_ms": 123}]}
+    recovered = _persisted_signal_entry_metadata({
+        "shadow_taker_fee_bps": 5.0, "signal_telemetry": frozen,
+    })
+    assert recovered["shadow_taker_fee_bps"] == 5.0
+    assert recovered["signal_telemetry"] == frozen
+
+
+def test_signal_open_telemetry_does_not_label_cross_window_or_stale_oi_as_current_conflict():
+    from datetime import datetime, timezone
+    from screener.service import _signal_open_telemetry
+
+    result = ScenarioResult(
+        symbol="ETHUSDT_PERP", name="Ethereum", scenario="LONG A", direction="LONG",
+        checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={
+            "last_closed_1h": {"close": 100.0},
+            "pre_send_market_price": 101.0,
+            "trend_retest_long": {"level": 90.0, "atr14": 5.0, "retest_open_time_ms": 1_800_000_000_000},
+            "market_context": {
+                "futures_flow_1h": 0.2, "spot_flow_1h": -0.1,
+                "futures_flow_last_closed_1h_open_time_ms": 1_800_000_000_000,
+                "spot_flow_window_open_time_ms": 1_800_003_600_000,
+                "spot_status": "AVAILABLE", "spot_flow_status": "AVAILABLE",
+                "oi_history_status": "STALE", "oi_latest_usd": "25000000",
+            },
+        },
+    )
+    settings = SimpleNamespace(
+        maker_fee_bps=2.0, taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        shadow_notional_usd=1000.0,
+    )
+    telemetry = _signal_open_telemetry(
+        result, settings, fetched_at=datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc),
+    )
+    assert "spot_vs_futures_flow_conflict_1h" not in telemetry
+    assert telemetry["oi_latest_usd_at_sent"] == 25_000_000.0
+    assert telemetry["oi_notional_below_30m_usd_at_sent"] is None
+
+
+def test_market_context_classifies_recent_incomplete_spot_hour_as_data_gap(monkeypatch):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    import screener.service as service
+    from screener.models import Candle
+
+    # Simulate the real runner arriving shortly after the hour boundary: the
+    # last Spot 5m bar is >7m old but still within the 70m target-hour window.
+    now = datetime(2026, 12, 19, 12, 7, tzinfo=timezone.utc)
+    now_ms = int(now.timestamp() * 1000)
+    class FrozenDateTime:
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz is not None else now.replace(tzinfo=None)
+    monkeypatch.setattr(service, "datetime", FrozenDateTime)
+
+    hour_open = (now_ms // 3_600_000 - 1) * 3_600_000
+    class FuturesClient:
+        def fetch_open_interest_history(self, *args, **kwargs): return []
+        def fetch_funding_rate_history(self, *args, **kwargs): return []
+    class SpotClient:
+        def resolve_symbol(self, symbol):
+            return SimpleNamespace(spot_symbol="ALTUSDT", spot_base_asset="ALT",
+                                   futures_base_asset="ALT", quote_asset="USDT", base_multiplier=1.0)
+        def fetch_candles(self, symbol, interval, *, limit, start_time_ms=None, end_time_ms=None):
+            # Eleven bars in the target hour: an actual gap, not an old feed.
+            return [Candle(hour_open + i * 300_000, hour_open + i * 300_000 + 299_999,
+                           1, 1.1, .9, 1, 10, 100, 1, 6, 60) for i in range(11)]
+
+    futures_hour = Candle(hour_open, hour_open + 3_599_999, 1, 1.1, .9, 1, 10, 100, 1, 6, 60)
+    settings = SimpleNamespace(p1={"scanner": {}})
+    context = service._market_context_for_symbol(
+        FuturesClient(), SpotClient(), "ALTUSDT", [futures_hour], settings,
+    )
+    assert context["spot_status"] == "DATA_GAP"
+    assert context["spot_flow_status"] == "DATA_GAP"
+
+
+def test_signal_progress_abort_persists_positive_binance_cooldown():
+    import inspect
+    from screener.binance import BinanceScanAbortError
+    from screener.service import _persist_binance_cooldown, run_scan_once
+
+    assert "_persist_binance_cooldown(store, exc, context=\"signal-progress measurement\")" in inspect.getsource(run_scan_once)
+
+    class Store:
+        def __init__(self): self.values = []
+        def record_binance_cooldown(self, seconds): self.values.append(seconds)
+
+    store = Store()
+    assert _persist_binance_cooldown(
+        store, BinanceScanAbortError("rate limited", retry_after_seconds=321),
+        context="signal-progress measurement",
+    ) is True
+    assert store.values == [321]
+    assert _persist_binance_cooldown(
+        store, BinanceScanAbortError("no retry window", retry_after_seconds=0),
+        context="signal-progress measurement",
+    ) is False
+    assert store.values == [321]

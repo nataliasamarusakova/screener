@@ -632,14 +632,25 @@ def test_persisted_reversal_marker_recovers_partial_state_without_resending(tmp_
         delivery_status="SENT",
     )
 
-    # Simulate a crash after the Telegram reversal record was persisted, but
-    # before the old/new per-scenario lifecycle rows were appended.
+    # Simulate a crash after the complete clean-schema reversal record was
+    # persisted, but before the old/new per-scenario lifecycle rows were appended.
+    opened_at_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    last_1h = new_long.technical["last_closed_1h"]
     store.record_notification(
         reversal_key, 77, recipient_key=_recipient_key(),
         event_group=f"REVERSAL|{row.symbol}|SHORT|LONG",
         fingerprint=new_fingerprint, event_state="SENT", direction="LONG",
-        pair="FILUSDT", scenario_code="LONG A", contract_type="PERPETUAL",
-        delivery_status="SENT",
+        invalidation_level=identity[3], pair="FILUSDT", scenario_code="LONG A",
+        contract_type="PERPETUAL", delivery_status="SENT",
+        entry_reference=0.77, entry_reference_time_ms=opened_at_ms - 1_000,
+        entry_reference_1h_open_time_ms=last_1h["open_time_ms"],
+        entry_reference_type="BINANCE_USDM_BEST_ASK_QUOTE_AT_SIGNAL",
+        signal_opened_at_ms=opened_at_ms, pre_send_market_price=0.77,
+        pre_send_market_price_at_ms=opened_at_ms - 1_000,
+        pre_send_market_price_source="BINANCE_BEST_ASK",
+        strategy_version="clean-start-test", shadow_maker_fee_bps=2.0,
+        shadow_taker_fee_bps=5.0, shadow_entry_execution_type="TAKER",
+        shadow_exit_execution_type="TAKER", shadow_notional_usd=1_000.0,
     )
 
     first = _collect_notifications(
@@ -661,6 +672,49 @@ def test_persisted_reversal_marker_recovers_partial_state_without_resending(tmp_
         recipient_keys=[_recipient_key()], contract_type="PERPETUAL"
     )
     assert len(active) == 1 and active[0]["event_group"] == new_group
+
+
+def test_incomplete_reversal_marker_is_not_rebuilt_from_current_candidate(tmp_path, monkeypatch):
+    import screener.service as service
+
+    FakeTelegram.sent = []
+    monkeypatch.setattr(service, "TelegramClient", FakeTelegram)
+    rows = _enriched()
+    row = rows[0]
+    store = Store(tmp_path / "incomplete-clean-start-marker")
+    new_long = _confirmed_result(row, "LONG", "LONG A", level=0.7500, close=0.7700)
+    identity = service._notification_identity(new_long)
+    assert identity is not None
+    new_group, new_event_key, new_fingerprint, new_level = identity
+
+    # The target group already has a terminal row, while the reversal marker
+    # carries a level but omits the immutable entry/fee snapshot required by
+    # the clean-start schema. A current candidate must not fill those gaps.
+    store.record_notification(
+        new_event_key, 66, recipient_key=_recipient_key(),
+        event_group=new_group, fingerprint="cancelled-clean-start-fp",
+        event_state="CANCELLED", direction="LONG", invalidation_level=new_level,
+        pair="FILUSDT", scenario_code="LONG A", contract_type="PERPETUAL",
+        delivery_status="SENT",
+    )
+    store.record_notification(
+        f"REVERSAL|{row.symbol}|SHORT|LONG|{new_event_key}", 77,
+        recipient_key=_recipient_key(),
+        event_group=f"REVERSAL|{row.symbol}|SHORT|LONG",
+        fingerprint=new_fingerprint, event_state="SENT", direction="LONG",
+        invalidation_level=new_level, pair="FILUSDT", scenario_code="LONG A",
+        related_event_keys=["old-short-event"], contract_type="PERPETUAL",
+        delivery_status="SENT",
+    )
+
+    assert _collect_notifications(
+        [new_long], rows, _settings(), store, True, False, contract_type="PERPETUAL"
+    ) == []
+    assert FakeTelegram.sent == []
+    latest = store.latest_notification_state(
+        new_group, recipient_key=_recipient_key(), contract_type="PERPETUAL"
+    )
+    assert latest is not None and latest["event_state"] == "CANCELLED"
 
 
 def test_retryable_reversal_failure_does_not_fall_through_to_separate_cancellation(tmp_path, monkeypatch):
@@ -692,6 +746,7 @@ def test_retryable_reversal_failure_does_not_fall_through_to_separate_cancellati
     monkeypatch.setattr(service, "TelegramClient", RetryableReversalTelegram)
     rows = _enriched()
     row = rows[0]
+    row.market.price = 0.766  # current market snapshot remains above the new LONG invalidation
     store = Store(tmp_path / "retryable-reversal")
     _activate_short(store, row, level=0.7659)
     opposite = _confirmed_result(row, "LONG", "LONG A", level=0.765, close=0.766)
@@ -781,7 +836,8 @@ def test_reversal_recovers_new_active_state_after_crash_between_old_and_new_writ
     store.record_notification = crash_after_old_state
     with pytest.raises(RuntimeError, match="OLD_STATE=REVERSED"):
         _collect_notifications(
-            [new_long], rows, _settings(), store, True, False, contract_type="PERPETUAL"
+            [new_long], rows, _settings(), store, True, False, contract_type="PERPETUAL",
+            fetched_at=datetime.now(timezone.utc),
         )
 
     # The reversal message and old terminal state are durable, but the new ACTIVE
@@ -793,7 +849,8 @@ def test_reversal_recovers_new_active_state_after_crash_between_old_and_new_writ
 
     store.record_notification = original_record
     second = _collect_notifications(
-        [new_long], rows, _settings(), store, True, False, contract_type="PERPETUAL"
+        [new_long], rows, _settings(), store, True, False, contract_type="PERPETUAL",
+        fetched_at=datetime.now(timezone.utc),
     )
 
     assert second == []
@@ -913,13 +970,24 @@ def test_orphan_reversal_marker_recovers_after_old_cancelled_new_group_state(tmp
         pair="FILUSDT", scenario_code="LONG A", contract_type="PERPETUAL",
         delivery_status="SENT",
     )
+    opened_at_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    last_1h = new_long.technical["last_closed_1h"]
     store.record_notification(
         reversal_key, 88, recipient_key=_recipient_key(),
         event_group=f"REVERSAL|{row.symbol}|SHORT|LONG",
         fingerprint=new_fingerprint, event_state="SENT", direction="LONG",
         invalidation_level=new_level, pair="FILUSDT", scenario_code="LONG A",
         related_event_keys=["old-short-event"], contract_type="PERPETUAL",
-        delivery_status="SENT",
+        delivery_status="SENT", entry_reference=0.77,
+        entry_reference_time_ms=opened_at_ms - 1_000,
+        entry_reference_1h_open_time_ms=last_1h["open_time_ms"],
+        entry_reference_type="BINANCE_USDM_BEST_ASK_QUOTE_AT_SIGNAL",
+        signal_opened_at_ms=opened_at_ms, pre_send_market_price=0.77,
+        pre_send_market_price_at_ms=opened_at_ms - 1_000,
+        pre_send_market_price_source="BINANCE_BEST_ASK",
+        strategy_version="clean-start-test", shadow_maker_fee_bps=2.0,
+        shadow_taker_fee_bps=5.0, shadow_entry_execution_type="TAKER",
+        shadow_exit_execution_type="TAKER", shadow_notional_usd=1_000.0,
     )
 
     assert _collect_notifications(
@@ -932,3 +1000,74 @@ def test_orphan_reversal_marker_recovers_after_old_cancelled_new_group_state(tmp
     assert recovered is not None
     assert recovered["event_key"] == new_event_key
     assert recovered["event_state"] == "ACTIVE"
+
+
+def test_sent_signal_uses_fresh_directional_binance_quote_as_entry_reference(monkeypatch, tmp_path):
+    import screener.service as service
+
+    monkeypatch.setattr(service, "TelegramClient", FakeTelegram)
+    rows = _enriched()
+    row = rows[0]
+    result = _confirmed_result(row, "LONG", "LONG A", level=0.75, close=0.766)
+    store = Store(tmp_path / "quote-entry")
+
+    class FreshQuote:
+        calls = 0
+
+        def fetch_book_ticker(self, symbol):
+            type(self).calls += 1
+            assert symbol == "FILUSDT"
+            return {
+                "symbol": symbol, "best_bid": 0.7658, "best_ask": 0.7662,
+                "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
+                "source": "BINANCE_USDM_BOOK_TICKER",
+            }
+
+    quote_client = FreshQuote()
+    settings = _settings()
+    settings.telegram_chat_ids = ["chat-1", "chat-2"]
+    outcomes = _collect_notifications(
+        [result], rows, settings, store, True, False,
+        binance_client=quote_client,
+    )
+
+    assert len(outcomes) == 2 and all(item["sent"] for item in outcomes)
+    assert quote_client.calls == 2
+    from screener.service import _recipient_storage_key
+    recipient_keys = [_recipient_storage_key(chat, settings) for chat in settings.telegram_chat_ids]
+    active = store.active_notification_states(recipient_keys=recipient_keys, contract_type="PERPETUAL")
+    assert len(active) == 2
+    assert {item["entry_reference"] for item in active} == {0.7662}
+    assert {item["entry_reference_type"] for item in active} == {"BINANCE_USDM_BEST_ASK_QUOTE_AT_SIGNAL"}
+    assert {item["pre_send_market_price_source"] for item in active} == {"BINANCE_BEST_ASK"}
+    assert len({item["signal_opened_at_ms"] for item in active}) == 1
+    assert active[0]["signal_opened_at_ms"] >= active[0]["pre_send_market_price_at_ms"]
+
+
+def test_later_recipient_revalidates_fresh_quote_after_original_snapshot_is_older_than_30s(monkeypatch):
+    import screener.service as service
+
+    row = _enriched()[0]
+    result = _confirmed_result(row, "LONG", "LONG A", level=0.75, close=0.766)
+    result.technical["signal_opened_at_ms"] = int(datetime.now(timezone.utc).timestamp() * 1000) - 60_000
+    result.technical["pre_send_market_price"] = 0.766
+    result.technical["pre_send_market_price_source"] = "BINANCE_BEST_ASK"
+    result.technical["pre_send_market_price_at_ms"] = int(datetime.now(timezone.utc).timestamp() * 1000) - 60_000
+
+    class FreshQuote:
+        calls = 0
+        def fetch_book_ticker(self, symbol):
+            self.calls += 1
+            return {
+                "best_bid": 0.7658, "best_ask": 0.7662,
+                "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
+            }
+
+    quote = FreshQuote()
+    assert service._pre_send_price_guard(
+        result, row, _settings(), binance_client=quote, fetched_at=datetime.now(timezone.utc),
+    ) is True
+    assert quote.calls == 1
+    # The fresh check must not mutate the immutable entry reference frozen for recipient 1.
+    assert result.technical["pre_send_market_price"] == 0.766
+    assert result.technical["pre_send_market_price_at_ms"] < int(datetime.now(timezone.utc).timestamp() * 1000) - 30_000

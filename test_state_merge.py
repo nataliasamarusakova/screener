@@ -368,3 +368,36 @@ def test_merge_state_rejects_candidate_observation_in_wrong_utc_day_file(tmp_pat
 
     with pytest.raises(ValueError, match="timestamp does not match UTC file date"):
         merge_state(remote, target)
+
+
+def test_merge_state_merges_universe_candles_1h_idempotently_and_rejects_conflicts(tmp_path):
+    remote, target = tmp_path / "remote", tmp_path / "target"
+    remote.mkdir()
+    target.mkdir()
+    c1 = {
+        "symbol": "BTCUSDT", "open_time_ms": 1_796_688_000_000,
+        "close_time_ms": 1_796_691_599_999, "open": 47000.0, "high": 47200.0,
+        "low": 46900.0, "close": 47100.0, "volume": 100.0, "quote_volume": 4700000.0,
+    }
+    c2 = {
+        "symbol": "ETHUSDT", "open_time_ms": 1_796_688_000_000,
+        "close_time_ms": 1_796_691_599_999, "open": 2500.0, "high": 2520.0,
+        "low": 2490.0, "close": 2510.0, "volume": 200.0, "quote_volume": 500000.0,
+    }
+    _write_jsonl(target / "universe_candles_1h" / "2026-12.jsonl", [c1])
+    _write_jsonl(remote / "universe_candles_1h" / "2026-12.jsonl", [c1, c2])
+
+    merge_state(remote, target)
+    merged = [
+        json.loads(line)
+        for line in (target / "universe_candles_1h" / "2026-12.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    assert [(r["symbol"], r["open_time_ms"]) for r in merged] == [
+        ("BTCUSDT", 1_796_688_000_000), ("ETHUSDT", 1_796_688_000_000),
+    ]
+
+    conflict = {**c1, "close": 47999.0}
+    _write_jsonl(remote / "universe_candles_1h" / "2026-12.jsonl", [conflict])
+    with pytest.raises(ValueError, match="Conflicting universe 1H candle"):
+        merge_state(remote, target)

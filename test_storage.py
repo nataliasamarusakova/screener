@@ -887,10 +887,16 @@ def test_notification_lifecycle_initializes_and_closes_signal_outcome(tmp_path):
         entry_reference_time_ms=1_790_000_000_000,
         entry_reference_1h_open_time_ms=1_789_996_400_000,
         entry_reference_type="BINANCE_FUTURES_LAST_CLOSED_1H_CLOSE",
-        strategy_version="1.1.0-p0", **common,
+        strategy_version="1.1.0-p0",
+        signal_telemetry={"extension_atr_at_sent": 1.25, "spot_flow_incomplete_at_sent": True},
+        **common,
     )
     signal_id = store.signal_outcomes()[0]["signal_id"]
-    assert store.signal_outcomes()[0]["outcome_event"] == "SIGNAL_OPENED"
+    opened = store.signal_outcomes()[0]
+    assert opened["outcome_event"] == "SIGNAL_OPENED"
+    assert opened["extension_atr_at_sent"] == 1.25
+    notification_record = store._current_notification_records()[0]
+    assert notification_record["signal_telemetry"]["extension_atr_at_sent"] == 1.25
 
     store.record_notification(
         "CANCEL|" + event_key + "|1790003600000", recipient_key="recipient",

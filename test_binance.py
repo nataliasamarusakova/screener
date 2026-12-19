@@ -673,3 +673,82 @@ def test_spot_candles_preserve_taker_buy_quote_volume(monkeypatch):
     assert len(candles) == 1
     assert candles[0].taker_buy_base_volume == 55.0
     assert candles[0].taker_buy_quote_volume == 60.5
+
+
+def test_binance_book_ticker_validates_and_returns_best_bid_ask(monkeypatch):
+    from screener.binance import BinanceDataError
+
+    client = BinanceClient("https://fapi.binance.com", min_interval_sec=0)
+    monkeypatch.setattr(client, "resolve_symbol", lambda _: "BTCUSDT")
+    monkeypatch.setattr(client, "_get_json", lambda *_args, **_kwargs: {
+        "symbol": "BTCUSDT", "bidPrice": "100.0", "askPrice": "100.1",
+    })
+    quote = client.fetch_book_ticker("BTCUSDT")
+    assert quote["best_bid"] == 100.0
+    assert quote["best_ask"] == 100.1
+    assert quote["source"] == "BINANCE_USDM_BOOK_TICKER"
+    assert quote["fetched_at_utc"]
+
+    monkeypatch.setattr(client, "_get_json", lambda *_args, **_kwargs: {
+        "symbol": "BTCUSDT", "bidPrice": "100.1", "askPrice": "100.0",
+    })
+    try:
+        client.fetch_book_ticker("BTCUSDT")
+    except BinanceDataError as exc:
+        assert "crossed" in str(exc).lower()
+    else:
+        raise AssertionError("Crossed book ticker must fail closed")
+
+
+def test_binance_bounded_historical_candles_can_opt_into_stale_complete_window(monkeypatch):
+    from datetime import datetime, timezone
+    from screener.binance import BinanceDataError
+
+    client = BinanceClient("https://fapi.binance.com", min_interval_sec=0)
+    monkeypatch.setattr(client, "resolve_symbol", lambda _: "BTCUSDT")
+    start = int(datetime(2026, 9, 1, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    rows = []
+    for index in range(12):
+        opened = start + index * 300_000
+        rows.append([
+            opened, "100", "101", "99", "100", "10",
+            opened + 299_999, "1000", 10, "5", "500", "0",
+        ])
+    monkeypatch.setattr(client, "_get_json", lambda *_args, **_kwargs: rows)
+
+    try:
+        client.fetch_candles(
+            "BTCUSDT", "5m", limit=12, start_time_ms=start,
+            end_time_ms=start + 3_599_999,
+        )
+    except BinanceDataError as exc:
+        assert "need at least 20" in str(exc)
+    else:
+        raise AssertionError("The general chart path must retain its 20-candle minimum")
+
+    candles = client.fetch_candles(
+        "BTCUSDT", "5m", limit=12, start_time_ms=start,
+        end_time_ms=start + 3_599_999, min_candles=12, allow_stale=True,
+    )
+    assert len(candles) == 12
+    assert candles[0].open_time_ms == start
+    assert candles[-1].close_time_ms == start + 3_599_999
+
+
+def test_spot_candles_raise_explicit_data_gap_instead_of_truncating(monkeypatch):
+    import pytest
+    from screener.binance import SpotDataError, SpotMarketClient
+
+    client = SpotMarketClient(min_interval_sec=0)
+    start = 1_700_000_000_000
+    raw = []
+    for opened in (start, start + 600_000):
+        raw.append([
+            opened, "1.0", "1.2", "0.9", "1.1", "100.0",
+            opened + 299_999, "110.0", 42, "55.0", "60.5", "0",
+        ])
+    monkeypatch.setattr(client, "_get_json", lambda *_args, **_kwargs: raw)
+
+    with pytest.raises(SpotDataError, match="DATA_GAP"):
+        client.fetch_candles("ALTUSDT", "5m", limit=12, start_time_ms=start,
+                             end_time_ms=start + 900_000)

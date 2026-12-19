@@ -19,8 +19,11 @@ def test_higher_low_uses_only_confirmed_swings(monkeypatch):
     monkeypatch.setattr(structure, "atr", lambda *_args, **_kwargs: 2.0)
     result = higher_low(values, left=1, right=1, lookback=30)
     assert result["confirmed"] is True
-    assert result["confirmation_open_time_ms"] > result["latest_open_time_ms"]
-    assert result["confirmation_close_time_ms"] == result["confirmation_open_time_ms"] + 59_999
+    latest = lows[-1]
+    confirmation = values[latest[0] + 1]
+    assert result["confirmation_open_time_ms"] == confirmation.open_time_ms
+    assert result["confirmation_close_time_ms"] == confirmation.close_time_ms
+    assert result["confirmation_open_time_ms"] != values[-1].open_time_ms
 
 
 def test_higher_low_is_invalidated_by_any_later_wick_below_latest_pivot(monkeypatch):

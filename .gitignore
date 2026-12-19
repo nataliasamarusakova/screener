@@ -4,8 +4,8 @@ __pycache__/
 *.py[cod]
 playwright/.cache/
 
-# Per-invocation diagnostics are local to a runner; durable state includes
-# 4H strategy snapshots, 5m candidate observations, poll freshness, and lifecycle journals.
+# Per-invocation diagnostics are local to a runner. Runtime journals are created fresh
+# and persisted by the workflow after the first clean-start reset.
 data/runs.jsonl
 
 # Explicitly generated recovery backups from rearm_failed_notification.py

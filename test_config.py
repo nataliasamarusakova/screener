@@ -210,4 +210,14 @@ def test_strategy_defaults_include_retest_age_three_and_oi_30m(tmp_path: Path, m
     settings = load_settings(tmp_path)
     assert settings.p1["structure"]["retest_lookback_bars"] == 8
     assert settings.p1["structure"]["retest_max_age_bars"] == 3
+    assert settings.p1["structure"]["min_stop_distance_pct"] == 0.0
+    assert settings.p1["structure"]["max_round_trip_fee_r"] == 0.50
     assert settings.p1["thresholds"]["quality_oi_min_usd"] == 30_000_000.0
+    assert settings.p1["scanner"]["record_universe_candles_1h"] is True
+    assert settings.p1["scanner"]["universe_candles_retention_days"] == 90
+    assert settings.p1["scanner"]["resolve_ambiguous_with_5m"] is True
+
+
+def test_short_e_snapshot_tolerance_matches_actions_runner_delay_allowance():
+    from screener.config import DEFAULT_P1_CONFIG
+    assert DEFAULT_P1_CONFIG["scenario"]["snapshot_interval_tolerance_minutes"] == 10
