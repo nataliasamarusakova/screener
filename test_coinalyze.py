@@ -1,5 +1,6 @@
 from screener.coinalyze import (
     CoinalyzeError,
+    CoinalyzeTimeoutError,
     RetryableCoinalyzeError,
     _page_content_with_retry,
     build_session_cookies,
@@ -623,6 +624,94 @@ def test_coinalyze_navigation_does_not_retry_permanent_authentication_error(monk
     assert len(calls) == 1
 
 
+def test_coinalyze_timeout_restarts_entire_browser_process(monkeypatch):
+    import screener.coinalyze as coinalyze_module
+
+    closed = []
+    class Resource:
+        def __init__(self, label):
+            self.label = label
+        def close(self):
+            closed.append(self.label)
+
+    old_browser, new_browser = Resource("browser-old"), Resource("browser-new")
+    old_context, new_context = Resource("context-old"), Resource("context-new")
+    old_page, new_page = Resource("page-old"), Resource("page-new")
+    calls = []
+
+    def page_content(page, _url, _timeout_ms):
+        calls.append(page)
+        if page is old_page:
+            raise TimeoutError("navigation timeout")
+        return FIXTURE_HTML
+
+    restarts = []
+    def restart(attempt):
+        restarts.append(attempt)
+        old_browser.close()
+        return new_browser, new_context, new_page
+
+    monkeypatch.setattr(coinalyze_module, "_page_content", page_content)
+    monkeypatch.setattr(coinalyze_module.time, "sleep", lambda _delay: None)
+    session = {"browser": old_browser, "context": old_context, "page": old_page}
+    result = _page_content_with_retry(
+        old_page, TEST_TABLE_URL, 1000, attempts=2, browser_restart_factory=restart,
+        session_ref=session, jitter_sec=0,
+    )
+
+    assert result == FIXTURE_HTML
+    assert restarts == [2]
+    assert calls == [old_page, new_page]
+    assert "browser-old" in closed
+    assert "page-old" in closed and "context-old" in closed
+    assert session == {"browser": new_browser, "context": new_context, "page": new_page}
+
+
+def test_coinalyze_root_probe_is_credential_free_and_logs_only_safe_metadata(monkeypatch, caplog):
+    import logging
+    import urllib.request
+    import screener.coinalyze as coinalyze_module
+
+    captured = {}
+    class Response:
+        status = 204
+        def __enter__(self): return self
+        def __exit__(self, *_args): return False
+        def getcode(self): return self.status
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            captured["url"] = request.full_url
+            captured["headers"] = dict(request.header_items())
+            captured["timeout"] = timeout
+            return Response()
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda: FakeOpener())
+    caplog.set_level(logging.WARNING, logger="screener.coinalyze")
+    result = coinalyze_module._probe_coinalyze_root(timeout_seconds=10.0)
+
+    assert captured["url"] == "https://coinalyze.net/"
+    assert "?" not in captured["url"] and "cookie" not in {k.lower() for k in captured["headers"]}
+    assert captured["timeout"] == 10.0
+    assert result["status_code"] == 204
+    assert set(result) == {"status_code", "error_type", "elapsed_ms"}
+    assert "https://" not in caplog.text and "cookie" not in caplog.text.lower()
+
+
+def test_coinalyze_retry_exhaustion_runs_exactly_one_root_probe(monkeypatch):
+    import pytest
+    import screener.coinalyze as coinalyze_module
+    calls = []
+    def timeout(*_args):
+        raise TimeoutError("private query=https://secret.invalid/?token=do-not-log")
+    monkeypatch.setattr(coinalyze_module, "_page_content", timeout)
+    monkeypatch.setattr(coinalyze_module, "_probe_coinalyze_root", lambda **kwargs: calls.append(kwargs))
+    monkeypatch.setattr(coinalyze_module.time, "sleep", lambda _delay: None)
+    with pytest.raises(CoinalyzeTimeoutError):
+        _page_content_with_retry(object(), TEST_TABLE_URL, 1000, attempts=3, jitter_sec=0)
+    assert calls == [{"timeout_seconds": 10.0}]
+
+
 def test_coinalyze_navigation_fails_closed_after_all_retry_attempts(monkeypatch):
     import screener.coinalyze as coinalyze_module
 
@@ -633,6 +722,7 @@ def test_coinalyze_navigation_fails_closed_after_all_retry_attempts(monkeypatch)
         raise TimeoutError("navigation timed out")
 
     monkeypatch.setattr(coinalyze_module, "_page_content", always_timeout)
+    monkeypatch.setattr(coinalyze_module, "_probe_coinalyze_root", lambda **_kwargs: {"status_code": 200})
     monkeypatch.setattr(coinalyze_module.time, "sleep", lambda _delay: None)
 
     try:
@@ -1351,3 +1441,258 @@ def test_safe_coinalyze_document_title_redacts_urls_and_secret_values():
     assert "private" not in title
     assert "[redacted]" in title
     assert len(_safe_document_title("x" * 500)) == 120
+
+
+def test_binance_only_timeout_maintenance_checks_active_positions_and_records_progress(monkeypatch):
+    from types import SimpleNamespace
+    import screener.service as service_module
+    from screener.models import Candle
+
+    active = [{
+        "event_group": "BTCUSDT_PERP.A|LONG_TEST", "pair": "BTCUSDT",
+        "contract_type": "PERPETUAL", "event_key": "event-1",
+        "recipient_key": "recipient-1",
+    }]
+    class FakeStore:
+        def active_notification_states(self, **kwargs):
+            assert kwargs["recipient_keys"] and kwargs["recipient_keys"][0].startswith("hmac-sha256:")
+            return active
+    class FakeBinance:
+        def __init__(self, *args, **kwargs):
+            self.init_args = args
+            self.init_kwargs = kwargs
+        def fetch_candles(self, symbol, interval, limit):
+            assert symbol == "BTCUSDT" and interval == "1h" and limit == 1000
+            return [Candle(1_700_000_000_000, 1_700_003_599_999, 100, 105, 99, 103, 1, 100, 10)]
+
+    observed = {}
+    def collect(results, rows, settings, store, alerts_allowed, dry_run, **kwargs):
+        observed["collect"] = (results, rows, alerts_allowed, dry_run, kwargs)
+        return [{"type": "cancellation", "symbol": "BTCUSDT_PERP.A"}]
+    def progress(store, active_states, candles, **kwargs):
+        observed["progress"] = (active_states, candles, kwargs)
+        return 2
+
+    monkeypatch.setattr(service_module, "BinanceClient", FakeBinance)
+    monkeypatch.setattr(service_module, "_collect_notifications", collect)
+    monkeypatch.setattr(service_module, "_record_signal_progress", progress)
+    settings = SimpleNamespace(
+        telegram_chat_ids=["chat"], telegram_storage_hash_key="storage-key",
+        binance_base_url="https://fapi.binance.com", binance_request_interval_sec=0.1,
+        binance_http_proxy="http://127.0.0.1:18080", binance_vpn_enabled=True,
+        p1={"scanner": {}},
+    )
+    result = service_module._maintain_active_positions_after_coinalyze_timeout(settings, FakeStore())
+
+    assert result == {
+        "active_positions": 1, "cancellations_checked": 1,
+        "signal_progress_records": 2,
+        "notifications": [{"type": "cancellation", "symbol": "BTCUSDT_PERP.A"}],
+    }
+    assert observed["collect"][0:4] == ([], [], False, False)
+    assert observed["progress"][0] == active
+    assert observed["progress"][2]["resolve_ambiguous_with_5m"] is True
+    assert "BTCUSDT" in observed["progress"][1]
+    assert "BTCUSDT_PERP.A" in observed["progress"][1]
+
+
+def test_scan_timeout_runs_maintenance_and_never_advances_poll_state(tmp_path, monkeypatch):
+    import screener.service as service_module
+    from types import SimpleNamespace
+
+    settings = SimpleNamespace(
+        data_dir=tmp_path / "data", dry_run=False, p1={"scanner": {}},
+        coinalyze_url=TEST_TABLE_URL, coinalyze_p_sid="p", coinalyze_chat_sid="c",
+        coinalyze_max_pages=20, coinalyze_headless=False, coinalyze_timeout_ms=45_000,
+        coinalyze_page_attempts=3, coinalyze_retry_backoff_sec=3.0,
+    )
+    monkeypatch.setattr(service_module, "fetch_table", lambda **_kwargs: (_ for _ in ()).throw(CoinalyzeTimeoutError("timeout")))
+    monkeypatch.setattr(service_module, "_maintain_active_positions_after_coinalyze_timeout",
+                        lambda *_args, **_kwargs: {"active_positions": 1, "cancellations_checked": 0, "signal_progress_records": 1})
+
+    result = service_module.run_scan_once(settings, dry_run=False)
+
+    assert result["status"] == "COINALYZE_TIMEOUT_MAINTENANCE_OK"
+    assert result["poll_state_updated"] is False
+    assert not (settings.data_dir / "poll_state.json").exists()
+
+
+def test_timeout_maintenance_continues_after_one_symbol_fetch_error(monkeypatch, caplog):
+    from types import SimpleNamespace
+    import logging
+    import screener.service as service_module
+    from screener.models import Candle
+
+    active = [
+        {"event_group": "BTCUSDT_PERP.A|LONG_TEST", "pair": "BTCUSDT", "contract_type": "PERPETUAL", "event_key": "btc", "recipient_key": "r"},
+        {"event_group": "ETHUSDT_PERP.A|LONG_TEST", "contract_type": "PERPETUAL", "event_key": "eth", "recipient_key": "r"},
+    ]
+
+    class FakeStore:
+        def active_notification_states(self, **kwargs):
+            return active
+
+    class FakeBinance:
+        def __init__(self, *args, **kwargs):
+            self.requested = []
+            instances.append(self)
+
+        def fetch_candles(self, symbol, interval, limit):
+            self.requested.append((symbol, interval, limit))
+            if symbol == "BTCUSDT":
+                raise RuntimeError("temporary symbol failure")
+            assert symbol == "ETHUSDT_PERP.A"
+            return [Candle(1_700_000_000_000, 1_700_003_599_999, 100, 105, 99, 103, 1, 100, 10)]
+
+    instances = []
+    observed = {}
+    def collect(*args, **kwargs):
+        observed["candles"] = kwargs["candles_1h_by_symbol"]
+        observed["technical"] = kwargs["technical_by_symbol"]
+        return [{"type": "cancellation", "symbol": "ETHUSDT_PERP.A"}]
+
+    def progress(_store, states, candles, **kwargs):
+        observed["progress_states"] = states
+        observed["progress_candles"] = candles
+        observed["progress_kwargs"] = kwargs
+        return 1
+
+    monkeypatch.setattr(service_module, "BinanceClient", FakeBinance)
+    monkeypatch.setattr(service_module, "_collect_notifications", collect)
+    monkeypatch.setattr(service_module, "_record_signal_progress", progress)
+    settings = SimpleNamespace(
+        telegram_chat_ids=["chat"], telegram_storage_hash_key="secret",
+        binance_base_url="https://fapi.binance.com", binance_request_interval_sec=0,
+        binance_http_proxy=None, binance_vpn_enabled=False,
+        p1={"scanner": {"resolve_ambiguous_with_5m": False}},
+    )
+
+    with caplog.at_level(logging.WARNING):
+        result = service_module._maintain_active_positions_after_coinalyze_timeout(settings, FakeStore())
+
+    assert instances[0].requested == [("BTCUSDT", "1h", 1000), ("ETHUSDT_PERP.A", "1h", 1000)]
+    assert "ETHUSDT_PERP.A" in observed["candles"]
+    assert "BTCUSDT_PERP.A" not in observed["candles"]
+    assert observed["progress_kwargs"]["resolve_ambiguous_with_5m"] is False
+    assert result["notifications"] == [{"type": "cancellation", "symbol": "ETHUSDT_PERP.A"}]
+    assert "temporary symbol failure" not in caplog.text
+    assert "Binance 1H fetch failed for BTCUSDT (RuntimeError)" in caplog.text
+
+
+def test_timeout_maintenance_propagates_binance_scan_abort(monkeypatch):
+    import pytest
+    from types import SimpleNamespace
+    import screener.service as service_module
+    from screener.binance import BinanceScanAbortError
+
+    active = [{
+        "event_group": "BTCUSDT_PERP.A|LONG_TEST", "pair": "BTCUSDT",
+        "contract_type": "PERPETUAL", "event_key": "btc", "recipient_key": "r",
+    }]
+
+    class FakeStore:
+        def active_notification_states(self, **kwargs):
+            return active
+
+    class FakeBinance:
+        def __init__(self, *args, **kwargs):
+            pass
+        def fetch_candles(self, *args, **kwargs):
+            raise BinanceScanAbortError("rate limited", retry_after_seconds=30)
+
+    monkeypatch.setattr(service_module, "BinanceClient", FakeBinance)
+    settings = SimpleNamespace(
+        telegram_chat_ids=["chat"], telegram_storage_hash_key="secret",
+        binance_base_url="https://fapi.binance.com", binance_request_interval_sec=0,
+        binance_http_proxy=None, binance_vpn_enabled=False, p1={"scanner": {}},
+    )
+    with pytest.raises(BinanceScanAbortError, match="rate limited"):
+        service_module._maintain_active_positions_after_coinalyze_timeout(settings, FakeStore())
+
+
+def test_cli_main_prints_complete_timeout_result_without_keyerror(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+    import sys
+    import screener.cli as cli_module
+    import screener.service as service_module
+
+    settings = SimpleNamespace(
+        data_dir=tmp_path / "data", dry_run=False, log_level="INFO", p1={"scanner": {}},
+        coinalyze_url=TEST_TABLE_URL, coinalyze_p_sid="p", coinalyze_chat_sid="c",
+        coinalyze_max_pages=20, coinalyze_headless=False, coinalyze_timeout_ms=45_000,
+        coinalyze_page_attempts=3, coinalyze_retry_backoff_sec=3.0,
+    )
+    monkeypatch.setattr(cli_module, "load_settings", lambda: settings)
+    monkeypatch.setattr(sys, "argv", ["screener"])
+    monkeypatch.setattr(
+        service_module, "fetch_table",
+        lambda **_kwargs: (_ for _ in ()).throw(CoinalyzeTimeoutError("timeout")),
+    )
+    monkeypatch.setattr(
+        service_module, "_maintain_active_positions_after_coinalyze_timeout",
+        lambda *_args, **_kwargs: {
+            "active_positions": 1, "cancellations_checked": 1,
+            "signal_progress_records": 0,
+            "notifications": [{"type": "cancellation", "symbol": "BTCUSDT"}],
+        },
+    )
+
+    cli_module.main()
+    output = capsys.readouterr().out
+    assert "Scan: COINALYZE_TIMEOUT_MAINTENANCE_OK | rows=0 | contract=UNKNOWN" in output
+    assert "signals=0 | notifications=1 | alert_guard=COINALYZE_TIMEOUT_MAINTENANCE_ONLY" in output
+
+
+
+def test_timeout_maintenance_binance_abort_persists_cooldown_in_scan(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import pytest
+    import screener.service as service_module
+    from screener.binance import BinanceScanAbortError
+
+    class FakeStore:
+        def __init__(self, *_args, **_kwargs):
+            self.cooldowns = []
+            self.finished = []
+        def prune(self, **kwargs):
+            return {}
+        def start_run(self):
+            return "run-1"
+        def binance_cooldown_remaining(self):
+            return 0
+        def finish_run(self, *args):
+            self.finished.append(args)
+        def record_binance_cooldown(self, seconds):
+            self.cooldowns.append(seconds)
+            return None
+
+    store = FakeStore()
+    class FakeBinance:
+        def __init__(self, *args, **kwargs):
+            pass
+        def fetch_candles(self, *args, **kwargs):
+            raise BinanceScanAbortError("rate limited", retry_after_seconds=45)
+
+    monkeypatch.setattr(service_module, "Store", lambda *_args, **_kwargs: store)
+    monkeypatch.setattr(service_module, "fetch_table", lambda **_kwargs: (_ for _ in ()).throw(CoinalyzeTimeoutError("timeout")))
+    monkeypatch.setattr(service_module, "BinanceClient", FakeBinance)
+    settings = SimpleNamespace(
+        data_dir=tmp_path / "data", dry_run=False, p1={"scanner": {}},
+        coinalyze_url=TEST_TABLE_URL, coinalyze_p_sid="p", coinalyze_chat_sid="c",
+        coinalyze_max_pages=20, coinalyze_headless=False, coinalyze_timeout_ms=45_000,
+        coinalyze_page_attempts=3, coinalyze_retry_backoff_sec=3.0,
+        telegram_chat_ids=["chat"], telegram_storage_hash_key="secret",
+        binance_base_url="https://fapi.binance.com", binance_request_interval_sec=0,
+        binance_http_proxy=None, binance_vpn_enabled=False,
+    )
+    # The active state is supplied by the store instance used by the helper.
+    store.active_notification_states = lambda **kwargs: [{
+        "event_group": "BTCUSDT_PERP.A|LONG_TEST", "pair": "BTCUSDT",
+        "contract_type": "PERPETUAL", "event_key": "btc", "recipient_key": "r",
+    }]
+
+    with pytest.raises(BinanceScanAbortError, match="rate limited"):
+        service_module.run_scan_once(settings, dry_run=False)
+
+    assert store.cooldowns == [45]
+    assert store.finished and store.finished[-1][3] == "BINANCE_ABORT"
