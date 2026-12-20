@@ -4,9 +4,10 @@ import logging
 import math
 import re
 import time
+import random
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
 
 from bs4 import BeautifulSoup
@@ -494,7 +495,20 @@ def _page_content(page: Any, url: str, timeout_ms: int) -> str:
     # Waiting for DOMContentLoaded can time out on pages with slow third-party
     # resources even after the document and table response have been committed.
     # Wait for the navigation commit, then for the actual data-bearing selector.
-    page.goto(url, wait_until="commit", timeout=timeout_ms)
+    try:
+        page.goto(url, wait_until="commit", timeout=timeout_ms)
+    except Exception as exc:
+        if _is_retryable_browser_exception(exc):
+            try:
+                body = page.locator("body").inner_text(timeout=1500).lower()
+            except Exception:
+                body = ""
+            if any(marker in body for marker in ("sign in", "log in", "login", "access denied")):
+                raise CoinalyzeError(
+                    "Coinalyze navigation reached an unauthenticated page; refresh "
+                    "COINALYZE_P_SID and COINALYZE_CHAT_SID in GitHub Secrets."
+                ) from exc
+        raise
     if "Attention Required" in page.content():
         log.warning("Coinalyze anti-bot challenge detected; waiting before table readiness check")
         page.wait_for_timeout(10_000)
@@ -546,43 +560,142 @@ def _page_content(page: Any, url: str, timeout_ms: int) -> str:
     return page.content()
 
 
+def _safe_header_value(value: Any, *, max_length: int = 160) -> str | None:
+    """Return a bounded, single-line diagnostic header value."""
+    if value is None:
+        return None
+    text = re.sub(r"[\r\n\t]+", " ", str(value)).strip()
+    return text[:max_length] or None
+
+
+def _attach_navigation_diagnostics(page: Any, attempt: int) -> None:
+    """Log only main-document metadata; never log request URLs or credentials."""
+    def on_response(response: Any) -> None:
+        try:
+            request = response.request
+            if getattr(request, "resource_type", None) != "document":
+                return
+            headers = response.headers or {}
+            selected = {
+                key: _safe_header_value(headers.get(key))
+                for key in ("server", "cf-ray", "cf-mitigated")
+                if headers.get(key) is not None
+            }
+            log.info(
+                "Coinalyze document response attempt=%d status=%s headers=%s",
+                attempt, getattr(response, "status", "unknown"), selected,
+            )
+        except Exception:
+            log.debug("Coinalyze document response diagnostics unavailable (attempt=%d)", attempt)
+
+    def on_request_failed(request: Any) -> None:
+        try:
+            if getattr(request, "resource_type", None) != "document":
+                return
+            raw_failure = str(getattr(request, "failure", None) or "")
+            # Playwright's failure is normally a net::ERR_* token. Do not emit
+            # arbitrary text because custom implementations may include URLs.
+            match = re.search(r"net::ERR_[A-Z0-9_]+", raw_failure)
+            failure = match.group(0) if match else ("request_failed" if raw_failure else "unknown")
+            log.warning(
+                "Coinalyze document request failed attempt=%d failure=%s",
+                attempt, failure,
+            )
+        except Exception:
+            log.debug("Coinalyze request-failure diagnostics unavailable (attempt=%d)", attempt)
+
+    try:
+        page.on("response", on_response)
+        page.on("requestfailed", on_request_failed)
+    except AttributeError:
+        # Lightweight test doubles may not implement Playwright event emitters.
+        return
+
+
+def _close_browser_session(session_ref: dict[str, Any] | None) -> None:
+    if not session_ref:
+        return
+    page = session_ref.get("page")
+    context = session_ref.get("context")
+    for resource in (page, context):
+        if resource is None:
+            continue
+        try:
+            resource.close()
+        except Exception:
+            pass
+
+
 def _page_content_with_retry(
     page: Any,
     url: str,
     timeout_ms: int,
     attempts: int = 3,
-    retry_backoff_sec: float = 3.0,
+    retry_backoff_sec: float = 5.0,
+    *,
+    page_factory: Callable[[int], tuple[Any, Any]] | None = None,
+    session_ref: dict[str, Any] | None = None,
+    jitter_sec: float = 1.0,
+    sleep: Callable[[float], None] | None = None,
+    random_uniform: Callable[[float, float], float] | None = None,
 ) -> str:
-    """Retry transient navigation failures without retrying permanent auth/config errors."""
+    """Retry transient browser failures in a fresh context/page when a factory is supplied."""
     attempts = max(1, min(5, int(attempts)))
+    sleep = sleep or time.sleep
+    random_uniform = random_uniform or random.uniform
     retry_backoff_sec = max(0.0, min(30.0, float(retry_backoff_sec)))
+    jitter_sec = max(0.0, min(5.0, float(jitter_sec)))
     last_error: Exception | None = None
+    current_page = page
     for attempt in range(1, attempts + 1):
+        attempt_timeout_ms = timeout_ms if attempt == 1 else max(timeout_ms, 60_000)
         try:
-            return _page_content(page, url, timeout_ms)
+            return _page_content(current_page, url, attempt_timeout_ms)
         except CoinalyzeError as exc:
-            # Expired cookies and invalid page state are not fixed by waiting.
+            # Authentication/configuration failures are permanent until secrets change.
             if not isinstance(exc, RetryableCoinalyzeError):
                 raise
             last_error = exc
         except Exception as exc:
-            # Retry actual Playwright failures (including its TimeoutError) and
-            # built-in timeouts; do not conceal programming or data errors.
             if not _is_retryable_browser_exception(exc):
                 raise
             last_error = exc
+
         if attempt >= attempts:
             break
-        delay = retry_backoff_sec * (2 ** (attempt - 1))
+        _close_browser_session(session_ref)
+        if page_factory is not None:
+            try:
+                new_context, new_page = page_factory(attempt + 1)
+            except Exception as exc:
+                raise CoinalyzeError(
+                    "Не удалось пересоздать браузерную сессию Coinalyze после временного сбоя."
+                ) from exc
+            current_page = new_page
+            if session_ref is not None:
+                session_ref["context"] = new_context
+                session_ref["page"] = new_page
+        # Default schedule for the two gaps in a three-attempt sequence: 5s, 15s.
+        # A custom non-default base remains supported for deterministic legacy callers.
+        # The production schedule is deliberately conservative; the legacy
+        # setting remains accepted for API compatibility but cannot reduce it.
+        base_delay = min(
+            30.0,
+            max((5.0, 15.0, 30.0)[min(attempt - 1, 2)], retry_backoff_sec * attempt),
+        )
+        jitter = random_uniform(0.0, jitter_sec) if jitter_sec else 0.0
+        delay = base_delay + jitter
         log.warning(
-            "Coinalyze page load attempt %d/%d failed (%s); retrying in %.1fs",
+            "Coinalyze page load attempt %d/%d failed (%s); retrying in %.1fs with a fresh browser context",
             attempt, attempts, type(last_error).__name__, delay,
         )
         if delay:
-            time.sleep(delay)
+            sleep(delay)
+    # Do not include the Playwright exception text: it can contain the full URL/query.
     raise CoinalyzeError(
         f"Не удалось загрузить таблицу Coinalyze после {attempts} попыток "
-        f"(timeout={timeout_ms}ms): {last_error}"
+        f"(initial_timeout={timeout_ms}ms; retry_timeout={max(timeout_ms, 60_000)}ms): "
+        f"{type(last_error).__name__ if last_error else 'unknown error'}"
     ) from last_error
 
 
@@ -962,7 +1075,7 @@ def fetch_table(
     headless: bool = True,
     timeout_ms: int = 45_000,
     page_attempts: int = 3,
-    retry_backoff_sec: float = 3.0,
+    retry_backoff_sec: float = 5.0,
 ) -> ScrapeResult:
     """Fetch the paginated Perpetual table using the saved URL and GitHub Secrets cookies."""
     parsed_url = urlparse(url)
@@ -987,25 +1100,29 @@ def fetch_table(
 
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=headless, args=["--no-sandbox", "--disable-dev-shm-usage"])
-        context = browser.new_context(
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"
-            ),
-            locale="en-US",
-            timezone_id="Europe/Berlin",
-            viewport={"width": 1920, "height": 1080},
-        )
-        # playwright-stealth 2.x installs init scripts on the context. Apply
-        # it before creating the page so the scripts are present before the
-        # first document is loaded.
-        _apply_stealth(context)
-        context.add_cookies(session_cookies)
-        page = context.new_page()
+        def create_browser_session(attempt_number: int) -> tuple[Any, Any]:
+            context = browser.new_context(
+                locale="en-US",
+                timezone_id="Europe/Berlin",
+                viewport={"width": 1920, "height": 1080},
+            )
+            # Apply stealth before page creation on every replacement context.
+            _apply_stealth(context)
+            context.add_cookies(session_cookies)
+            page = context.new_page()
+            _attach_navigation_diagnostics(page, attempt_number)
+            return context, page
+
+        context, page = create_browser_session(1)
+        session_ref: dict[str, Any] = {"context": context, "page": page}
         try:
             first_html = _page_content_with_retry(
-                page, url, timeout_ms, attempts=page_attempts, retry_backoff_sec=retry_backoff_sec
+                page, url, timeout_ms, attempts=page_attempts,
+                retry_backoff_sec=retry_backoff_sec, page_factory=create_browser_session,
+                session_ref=session_ref,
             )
+            page = session_ref["page"]
+            context = session_ref["context"]
             # The user-provided saved URL explicitly selects contract_type=perpetual.
             contract_type = detect_contract_type(first_html, url)
             html_pages: list[str] = [first_html]
@@ -1039,8 +1156,10 @@ def fetch_table(
                         current_html = _page_content_with_retry(
                             page, next_url, timeout_ms,
                             attempts=page_attempts,
-                            retry_backoff_sec=retry_backoff_sec,
+                            retry_backoff_sec=5.0,
+                            page_factory=create_browser_session, session_ref=session_ref,
                         )
+                        page = session_ref["page"]
                     except Exception as exc:
                         raise IncompleteUniverseError(
                             f"Не удалось загрузить страницу {page_number}: {exc}"
@@ -1062,8 +1181,10 @@ def fetch_table(
                         current_html = _page_content_with_retry(
                             page, next_url, timeout_ms,
                             attempts=page_attempts,
-                            retry_backoff_sec=retry_backoff_sec,
+                            retry_backoff_sec=5.0,
+                            page_factory=create_browser_session, session_ref=session_ref,
                         )
+                        page = session_ref["page"]
                     except Exception as exc:
                         raise IncompleteUniverseError(
                             f"Не удалось загрузить страницу {len(html_pages) + 1}: {exc}"
@@ -1124,7 +1245,7 @@ def fetch_table(
                     )
                 log.info("Coinalyze page %d: parsed=%d added=%d unique_total=%d", page_no, len(page_rows), added, len(rows))
         finally:
-            context.close()
+            _close_browser_session(session_ref)
             browser.close()
 
     if contract_type == "ALL_CONTRACTS":
