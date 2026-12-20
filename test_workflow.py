@@ -193,3 +193,21 @@ def test_universe_archive_runs_after_notification_collection():
     archive_at = source.index("_archive_universe_candles_1h(", collect_at)
     assert collect_at < archive_at
     assert "except BinanceScanAbortError as exc:" in source[archive_at:archive_at + 1000]
+
+
+def test_coinalyze_ci_uses_headed_chromium_under_xvfb_and_checks_headless_markers():
+    workflow = (Path(__file__).resolve().parent / ".github/workflows/screener.yml").read_text()
+    assert "sudo apt-get install -y xvfb" in workflow
+    verify = workflow.split("- name: Verify Playwright Chromium launch", 1)[1].split("- name:", 1)[0]
+    assert "xvfb-run -a python" in verify
+    assert "launch(headless=False" in verify
+    assert '"HeadlessChrome" in str(value)' in verify
+    assert "navigator.userAgentData.brands" in verify
+    assert 'COINALYZE_HEADLESS: "false"' in workflow
+    live = workflow.split("- name: Analyse Coinalyze table and notify Telegram", 1)[1].split("- name:", 1)[0]
+    assert "xvfb-run -a python -m screener" in live
+
+
+def test_coinalyze_headless_environment_default_remains_true():
+    source = (Path(__file__).resolve().parent / "screener/config.py").read_text()
+    assert '_bool_env("COINALYZE_HEADLESS", True)' in source

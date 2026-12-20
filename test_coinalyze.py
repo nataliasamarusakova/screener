@@ -1250,3 +1250,104 @@ def test_javascript_pagination_fails_closed_when_dom_click_does_not_advance():
             FakePage(), '<div class="pagination"><button>2</button></div>',
             TEST_TABLE_URL, "OLD", attempts=2, retry_backoff_sec=0,
         )
+
+
+def test_coinalyze_403_attention_required_fails_fast_without_long_table_wait(caplog):
+    import logging
+    import pytest
+    from types import SimpleNamespace
+    from screener.coinalyze import _page_content
+
+    class FakeLocator:
+        def inner_text(self, **_kwargs):
+            return "Attention Required"
+
+    class FakePage:
+        def __init__(self):
+            self.waits = []
+            self.selector_timeouts = []
+
+        def goto(self, *_args, **_kwargs):
+            return SimpleNamespace(status=403)
+
+        def title(self):
+            return "Attention Required! | Cloudflare"
+
+        def wait_for_timeout(self, ms):
+            self.waits.append(ms)
+
+        def wait_for_selector(self, selector, timeout):
+            self.selector_timeouts.append(timeout)
+            raise TimeoutError("not a table")
+
+        def locator(self, _selector):
+            return FakeLocator()
+
+    page = FakePage()
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(CoinalyzeError, match="заблокирован Cloudflare/WAF"):
+            _page_content(page, TEST_TABLE_URL, 60_000)
+
+    assert page.waits == [2_000]
+    assert page.selector_timeouts == [3_000]
+    assert "Attention Required! | Cloudflare" in caplog.text
+    assert "https://" not in caplog.text
+
+
+def test_coinalyze_403_just_a_moment_is_not_classified_as_hard_waf_block():
+    from types import SimpleNamespace
+    from screener.coinalyze import _page_content
+
+    class FakeLocator:
+        def inner_text(self, **_kwargs):
+            return "Please wait"
+
+        def count(self):
+            return 1
+
+    class FakePage:
+        def __init__(self):
+            self.timeouts = []
+
+        def goto(self, *_args, **_kwargs):
+            return SimpleNamespace(status=403)
+
+        def title(self):
+            return "Just a moment..."
+
+        def wait_for_timeout(self, ms):
+            self.timeouts.append(ms)
+
+        def wait_for_selector(self, _selector, timeout):
+            assert timeout == 1234
+
+        def locator(self, selector):
+            if selector == ".pagination":
+                class EmptyLocator:
+                    def count(self):
+                        return 0
+                return EmptyLocator()
+            return FakeLocator()
+
+        def evaluate(self, _script):
+            return None
+
+        def content(self):
+            return "<html></html>"
+
+    page = FakePage()
+    # The selector becomes ready immediately; the JS challenge is not treated
+    # as a permanent WAF block solely because the initial document was 403.
+    assert _page_content(page, TEST_TABLE_URL, 1234) == "<html></html>"
+    assert page.timeouts[0] == 1500
+
+
+def test_safe_coinalyze_document_title_redacts_urls_and_secret_values():
+    from screener.coinalyze import _safe_document_title
+
+    title = _safe_document_title("Attention Required https://example.invalid/path?token=abc session=private")
+    assert "https://" not in title
+    assert "abc" not in title
+    assert "private" not in title
+    assert "[redacted]" in title
+    assert len(_safe_document_title("x" * 500)) == 120
