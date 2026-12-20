@@ -114,16 +114,22 @@ jobs:
         if: steps.cache-runtime.outputs.cache-hit == 'true'
         run: echo "Playwright Chromium cache hit; browser download skipped."
 
+      - name: Install Xvfb for headed Chromium
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+
       - name: Verify Playwright Chromium launch
         shell: bash
         run: |
           set -euo pipefail
-          python - <<'PY'
+          xvfb-run -a python - <<'PY'
           from playwright.sync_api import sync_playwright
           from playwright_stealth import Stealth
 
           with sync_playwright() as playwright:
-              browser = playwright.chromium.launch(headless=True)
+              browser = playwright.chromium.launch(headless=False, args=["--no-sandbox"])
               try:
                   if browser.version != "161.0.8219.4":
                       raise RuntimeError(
@@ -135,9 +141,12 @@ jobs:
                   # Apply it before creating a page or navigating to a document.
                   Stealth().apply_stealth_sync(context)
                   page = context.new_page()
-                  page.goto(
-                      "data:text/html,<html><body><main>chromium-ready</main></body></html>"
-                  )
+                  observed = {}
+                  def inspect_request(route):
+                      observed.update(route.request.headers)
+                      route.fulfill(status=200, content_type="text/html", body="<html><body><main>chromium-ready</main></body></html>")
+                  page.route("https://ua-check.invalid/**", inspect_request)
+                  page.goto("https://ua-check.invalid/")
                   actual = page.locator("main").inner_text()
                   if actual != "chromium-ready":
                       raise RuntimeError(f"Unexpected Chromium smoke-test result: {actual!r}")
@@ -147,6 +156,18 @@ jobs:
                   language = page.evaluate("navigator.language")
                   if language != "en-US":
                       raise RuntimeError(f"Unexpected browser locale: {language!r}")
+                  user_agent = page.evaluate("navigator.userAgent")
+                  brands = page.evaluate("navigator.userAgentData ? navigator.userAgentData.brands : []")
+                  if not brands:
+                      raise RuntimeError("navigator.userAgentData.brands is unavailable; cannot verify native Chromium brand")
+                  sec_ch_ua = observed.get("sec-ch-ua", "")
+                  for label, value in (("navigator.userAgent", user_agent), ("User-Agent", observed.get("user-agent", "")), ("Sec-CH-UA", sec_ch_ua), ("navigator.userAgentData.brands", str(brands))):
+                      if "HeadlessChrome" in str(value):
+                          raise RuntimeError(f"HeadlessChrome unexpectedly present in {label}: {value!r}")
+                  if not observed.get("user-agent", "").startswith("Mozilla/") or "Chrome/" not in observed.get("user-agent", ""):
+                      raise RuntimeError(f"Unexpected native User-Agent: {observed.get('user-agent')!r}")
+                  if not sec_ch_ua:
+                      raise RuntimeError("Chromium did not send Sec-CH-UA on the smoke-test request")
               finally:
                   browser.close()
           print("Playwright Chromium launch, render and playwright-stealth smoke test: OK")
@@ -276,6 +297,7 @@ jobs:
           COINALYZE_TIMEOUT_MS: "45000"
           COINALYZE_PAGE_ATTEMPTS: "3"
           COINALYZE_RETRY_BACKOFF_SEC: "3"
+          COINALYZE_HEADLESS: "false"
         run: |
           set -euo pipefail
           for secret_name in COINALYZE_URL COINALYZE_P_SID COINALYZE_CHAT_SID; do
@@ -295,7 +317,7 @@ jobs:
               exit 1
             fi
           fi
-          python -m screener
+          xvfb-run -a python -m screener
         timeout-minutes: 15
 
       - name: Stop Binance-only WireProxy
