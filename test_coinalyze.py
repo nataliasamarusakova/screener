@@ -284,6 +284,11 @@ def test_fetch_table_uses_session_cookies_and_reads_the_saved_page(monkeypatch):
         "p_sid", "chat_sid", "cookies_accepted"
     ] for cookies in captured["cookies_by_context"])
     assert all("user_agent" not in kwargs for kwargs in captured["context_kwargs"])
+    assert all("extra_http_headers" not in kwargs for kwargs in captured["context_kwargs"])
+    assert all(kwargs["locale"] == "en-US" for kwargs in captured["context_kwargs"])
+    assert all(kwargs["timezone_id"] == "Europe/Berlin" for kwargs in captured["context_kwargs"])
+    assert all(kwargs["screen"] == {"width": 1920, "height": 1080} for kwargs in captured["context_kwargs"])
+    assert all(kwargs["device_scale_factor"] == 1 for kwargs in captured["context_kwargs"])
     assert captured["browser_order"].count("stealth") == 2
     assert {row.symbol for row in result.rows} == {"BTCUSDT_PERP.A", "ETHUSDT_PERP.A"}
 
@@ -521,7 +526,20 @@ def test_coinalyze_navigation_diagnostics_log_only_safe_document_metadata(caplog
     page = FakePage()
     _attach_navigation_diagnostics(page, 2)
     secret = "TOP_SECRET_COOKIE_VALUE"
-    request = SimpleNamespace(resource_type="document", failure=f"failed https://coinalyze.net/?sid={secret}")
+    request_headers = {
+        "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "accept-language": "en-US",
+        "user-agent": "Mozilla/5.0 Chrome/161.0.0.0 Safari/537.36",
+        "sec-fetch-dest": "document",
+        "sec-fetch-mode": "navigate",
+        "sec-fetch-site": "none",
+        "cookie": secret,
+        "authorization": f"Bearer {secret}",
+    }
+    request = SimpleNamespace(
+        resource_type="document", headers=request_headers,
+        failure=f"failed https://coinalyze.net/?sid={secret}",
+    )
     response = SimpleNamespace(
         request=SimpleNamespace(resource_type="document"),
         status=503,
@@ -529,15 +547,21 @@ def test_coinalyze_navigation_diagnostics_log_only_safe_document_metadata(caplog
     )
 
     with caplog.at_level(logging.INFO, logger="screener.coinalyze"):
+        handlers["request"](request)
         handlers["response"](response)
         handlers["requestfailed"](request)
 
     output = caplog.text
+    assert "accept-language" in output and "en-US" in output
+    assert "sec-fetch-mode" in output and "navigate" in output
+    assert "user-agent" in output and "Chrome/161.0.0.0" in output
     assert "status=503" in output
     assert "cloudflare" in output and "abc123-FRA" in output and "challenge" in output
     assert "TOP_SECRET_COOKIE_VALUE" not in output
     assert "coinalyze.net" not in output
     assert "set-cookie" not in output
+    assert "authorization" not in output
+    assert "cookie" not in output
 
 
 def test_coinalyze_navigation_does_not_retry_expired_cookies(monkeypatch):

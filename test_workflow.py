@@ -25,6 +25,9 @@ def test_workflow_verifies_exact_runtime_dependencies_and_stealth_browser_api():
     workflow = (Path(__file__).resolve().parent / ".github/workflows/screener.yml").read_text()
     assert "Verify pinned runtime dependencies" in workflow
     assert '"playwright-stealth": "2.0.3"' in workflow
+    assert '"playwright": "1.66.1"' in workflow
+    assert 'browser.version != "161.0.8219.4"' in workflow
+    assert 'page.evaluate("navigator.language")' in workflow
     assert "from playwright_stealth import Stealth" in workflow
     assert "Stealth().apply_stealth_sync(context)" in workflow
     assert workflow.index("Stealth().apply_stealth_sync(context)") < workflow.index("page = context.new_page()")
@@ -88,7 +91,7 @@ def test_runtime_requirements_are_exactly_pinned_in_one_file():
     assert requirements == [
         "beautifulsoup4==4.15.0",
         "lxml==6.1.3",
-        "playwright==1.62.0",
+        "playwright==1.66.1",
         "playwright-stealth==2.0.3",
         "requests==2.34.2",
         "pytest==8.4.2",

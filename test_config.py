@@ -81,7 +81,7 @@ def test_expensive_optional_binance_context_is_opt_in(tmp_path: Path, monkeypatc
     assert settings.binance_fetch_orderbook is True
 
 
-def test_live_telegram_configuration_warns_when_storage_hash_key_is_not_stable(tmp_path, monkeypatch, caplog):
+def test_live_telegram_configuration_keeps_optional_hash_key_silent(tmp_path, monkeypatch, caplog):
     _set_required_secrets(monkeypatch)
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "bot-token")
     monkeypatch.setenv("TELEGRAM_CHAT_IDS", "12345")
@@ -91,7 +91,7 @@ def test_live_telegram_configuration_warns_when_storage_hash_key_is_not_stable(t
         settings = load_settings(tmp_path)
 
     assert settings.telegram_storage_hash_key == ""
-    assert "Rotating the bot token can orphan" in caplog.text
+    assert "TELEGRAM_STORAGE_HASH_KEY is unset" not in caplog.text
 
 
 def test_coinalyze_timeout_and_retry_settings_are_configurable(tmp_path: Path, monkeypatch):
