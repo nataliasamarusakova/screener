@@ -61,14 +61,13 @@ jobs:
           cache-dependency-path: |
             requirements.txt
 
-      # Hosted runners are fresh. Cache pip downloads, the actual Chromium bundle,
-      # and the checksum-pinned WireProxy archive between workflow executions.
-      - name: Cache Python packages, Playwright browser and WireProxy
+      # Hosted runners are fresh. setup-python caches pip downloads; this cache
+      # preserves the actual Chromium bundle and checksum-pinned WireProxy archive.
+      - name: Cache Playwright browser and WireProxy
         id: cache-runtime
         uses: actions/cache@v4
         with:
           path: |
-            ~/.cache/pip
             ~/.cache/ms-playwright
             ~/.cache/wireproxy
           key: screener-${{ runner.os }}-ubuntu-24.04-py3.11-${{ hashFiles('requirements.txt') }}-pw1661-chromium-wireproxy-v1.1.3
@@ -114,11 +113,15 @@ jobs:
         if: steps.cache-runtime.outputs.cache-hit == 'true'
         run: echo "Playwright Chromium cache hit; browser download skipped."
 
-      - name: Install Xvfb for headed Chromium
+      - name: Ensure Xvfb is available for headed Chromium
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y xvfb
+          if ! command -v xvfb-run >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y xvfb
+          else
+            echo "Xvfb is already available; installation skipped."
+          fi
 
       - name: Verify Playwright Chromium launch
         shell: bash
