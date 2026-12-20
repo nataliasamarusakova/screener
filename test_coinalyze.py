@@ -186,7 +186,8 @@ def test_fetch_table_uses_session_cookies_and_reads_the_saved_page(monkeypatch):
     import types
 
     html = FIXTURE_HTML
-    captured = {}
+    captured = {"contexts": [], "cookies_by_context": [], "context_kwargs": []}
+    goto_calls = []
 
     class FakeLocator:
         def __init__(self, selector):
@@ -198,8 +199,11 @@ def test_fetch_table_uses_session_cookies_and_reads_the_saved_page(monkeypatch):
 
     class FakePage:
         def goto(self, target_url, *_args, **_kwargs):
+            goto_calls.append(target_url)
             captured["url"] = target_url
             captured["wait_until"] = _kwargs.get("wait_until")
+            if len(goto_calls) == 1:
+                raise TimeoutError("temporary navigation timeout")
 
         def wait_for_timeout(self, *_args):
             pass
@@ -217,8 +221,11 @@ def test_fetch_table_uses_session_cookies_and_reads_the_saved_page(monkeypatch):
             return html
 
     class FakeContext:
+        def __init__(self):
+            captured["contexts"].append(self)
+
         def add_cookies(self, cookies):
-            captured["cookies"] = cookies
+            captured["cookies_by_context"].append(cookies)
 
         def new_page(self):
             captured.setdefault("browser_order", []).append("new_page")
@@ -228,7 +235,8 @@ def test_fetch_table_uses_session_cookies_and_reads_the_saved_page(monkeypatch):
             pass
 
     class FakeBrowser:
-        def new_context(self, **_kwargs):
+        def new_context(self, **kwargs):
+            captured["context_kwargs"].append(kwargs)
             return FakeContext()
 
         def close(self):
@@ -254,6 +262,7 @@ def test_fetch_table_uses_session_cookies_and_reads_the_saved_page(monkeypatch):
         captured.setdefault("browser_order", []).append("stealth")
 
     monkeypatch.setattr("screener.coinalyze._apply_stealth", record_stealth)
+    monkeypatch.setattr("screener.coinalyze.time.sleep", lambda _delay: None)
 
     result = fetch_table(
         url=TEST_TABLE_URL,
@@ -269,10 +278,14 @@ def test_fetch_table_uses_session_cookies_and_reads_the_saved_page(monkeypatch):
     assert captured["wait_until"] == "commit"
     assert captured["browser_order"].index("stealth") < captured["browser_order"].index("new_page")
     assert captured["stealth_target"] is not None
-    assert {row.symbol for row in result.rows} == {"BTCUSDT_PERP.A", "ETHUSDT_PERP.A"}
-    assert [cookie["name"] for cookie in captured["cookies"]] == [
+    assert len(captured["contexts"]) == 2
+    assert len(captured["cookies_by_context"]) == 2
+    assert all([cookie["name"] for cookie in cookies] == [
         "p_sid", "chat_sid", "cookies_accepted"
-    ]
+    ] for cookies in captured["cookies_by_context"])
+    assert all("user_agent" not in kwargs for kwargs in captured["context_kwargs"])
+    assert captured["browser_order"].count("stealth") == 2
+    assert {row.symbol for row in result.rows} == {"BTCUSDT_PERP.A", "ETHUSDT_PERP.A"}
 
 
 def test_fetch_table_loads_all_contiguous_pagination_urls_from_first_page(monkeypatch):
@@ -427,8 +440,11 @@ def test_coinalyze_navigation_retries_transient_timeouts_with_exponential_backof
     calls = []
     delays = []
 
+    timeouts = []
+
     def flaky_page_content(_page, _url, _timeout_ms):
         calls.append(1)
+        timeouts.append(_timeout_ms)
         if len(calls) < 3:
             raise TimeoutError("navigation timed out")
         return FIXTURE_HTML
@@ -437,13 +453,107 @@ def test_coinalyze_navigation_retries_transient_timeouts_with_exponential_backof
     monkeypatch.setattr(coinalyze_module.time, "sleep", delays.append)
 
     html = _page_content_with_retry(
-        object(), TEST_TABLE_URL, timeout_ms=45_000, attempts=3, retry_backoff_sec=2.0
+        object(), TEST_TABLE_URL, timeout_ms=45_000, attempts=3,
+        retry_backoff_sec=2.0, jitter_sec=0,
     )
 
     assert html == FIXTURE_HTML
     assert len(calls) == 3
-    assert delays == [2.0, 4.0]
+    assert delays == [5.0, 15.0]
+    assert timeouts == [45_000, 60_000, 60_000]
 
+
+
+def test_coinalyze_navigation_recreates_context_and_page_after_timeout(monkeypatch):
+    import screener.coinalyze as coinalyze_module
+
+    closed = []
+    created = []
+    pages = [object(), object()]
+
+    class Resource:
+        def __init__(self, label):
+            self.label = label
+
+        def close(self):
+            closed.append(self.label)
+
+    contexts = [Resource("context-1"), Resource("context-2")]
+
+    def factory(attempt):
+        created.append(attempt)
+        return contexts[attempt - 1], pages[attempt - 1]
+
+    calls = []
+
+    def flaky(page, _url, _timeout_ms):
+        calls.append(page)
+        if len(calls) == 1:
+            raise TimeoutError("navigation timed out")
+        return FIXTURE_HTML
+
+    monkeypatch.setattr(coinalyze_module, "_page_content", flaky)
+    monkeypatch.setattr(coinalyze_module.time, "sleep", lambda _delay: None)
+    session = {"context": contexts[0], "page": pages[0]}
+
+    result = _page_content_with_retry(
+        pages[0], TEST_TABLE_URL, 45_000, attempts=2,
+        page_factory=factory, session_ref=session, jitter_sec=0,
+    )
+
+    assert result == FIXTURE_HTML
+    assert calls == pages
+    assert created == [2]
+    assert "context-1" in closed and "context-2" not in closed
+    assert session == {"context": contexts[1], "page": pages[1]}
+
+
+def test_coinalyze_navigation_diagnostics_log_only_safe_document_metadata(caplog):
+    import logging
+    from types import SimpleNamespace
+    from screener.coinalyze import _attach_navigation_diagnostics
+
+    handlers = {}
+    class FakePage:
+        def on(self, event, callback):
+            handlers[event] = callback
+
+    page = FakePage()
+    _attach_navigation_diagnostics(page, 2)
+    secret = "TOP_SECRET_COOKIE_VALUE"
+    request = SimpleNamespace(resource_type="document", failure=f"failed https://coinalyze.net/?sid={secret}")
+    response = SimpleNamespace(
+        request=SimpleNamespace(resource_type="document"),
+        status=503,
+        headers={"server": "cloudflare", "cf-ray": "abc123-FRA", "cf-mitigated": "challenge", "set-cookie": secret},
+    )
+
+    with caplog.at_level(logging.INFO, logger="screener.coinalyze"):
+        handlers["response"](response)
+        handlers["requestfailed"](request)
+
+    output = caplog.text
+    assert "status=503" in output
+    assert "cloudflare" in output and "abc123-FRA" in output and "challenge" in output
+    assert "TOP_SECRET_COOKIE_VALUE" not in output
+    assert "coinalyze.net" not in output
+    assert "set-cookie" not in output
+
+
+def test_coinalyze_navigation_does_not_retry_expired_cookies(monkeypatch):
+    import screener.coinalyze as coinalyze_module
+    calls = []
+
+    def expired(_page, _url, _timeout_ms):
+        calls.append(1)
+        raise CoinalyzeError("Coinalyze cookies expired; refresh session")
+
+    monkeypatch.setattr(coinalyze_module, "_page_content", expired)
+    monkeypatch.setattr(coinalyze_module.time, "sleep", lambda _delay: None)
+    import pytest
+    with pytest.raises(CoinalyzeError, match="cookies expired"):
+        _page_content_with_retry(object(), TEST_TABLE_URL, 45_000, attempts=3)
+    assert len(calls) == 1
 
 def test_coinalyze_navigation_does_not_retry_unexpected_programming_errors(monkeypatch):
     import screener.coinalyze as coinalyze_module
