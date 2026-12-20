@@ -5,6 +5,8 @@ import math
 import re
 import time
 import random
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -27,6 +29,10 @@ class IncompleteUniverseError(CoinalyzeError):
 
 class RetryableCoinalyzeError(CoinalyzeError):
     """A temporary navigation/table-readiness failure that may succeed on retry."""
+
+
+class CoinalyzeTimeoutError(CoinalyzeError):
+    """The table navigation timed out after bounded retries."""
 
 
 @dataclass(slots=True)
@@ -491,6 +497,56 @@ def _is_retryable_browser_exception(exc: Exception) -> bool:
     return isinstance(exc, TimeoutError) or type(exc).__module__.startswith("playwright.")
 
 
+def _is_timeout_exception(exc: Exception) -> bool:
+    """Recognize direct or wrapped built-in/Playwright timeout exceptions."""
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, TimeoutError) or type(current).__name__ == "TimeoutError":
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _probe_coinalyze_root(*, timeout_seconds: float = 10.0) -> dict[str, Any]:
+    """Make one credential-free root probe; return only safe status/type/timing metadata."""
+    started = time.monotonic()
+    status_code: int | None = None
+    error_type: str | None = None
+    request = urllib.request.Request(
+        "https://coinalyze.net/",
+        headers={"User-Agent": "Mozilla/5.0"},
+        method="GET",
+    )
+    try:
+        # A fresh default opener has no CookieJar/CookieProcessor, so this
+        # diagnostic request cannot inherit the scraper's authenticated session.
+        opener = urllib.request.build_opener()
+        with opener.open(request, timeout=timeout_seconds) as response:
+            raw_status = getattr(response, "status", None)
+            if raw_status is None:
+                raw_status = response.getcode()
+            status_code = int(raw_status)
+            # Do not read the body; this is only a reachability probe.
+    except urllib.error.HTTPError as exc:
+        status_code = int(exc.code)
+        try:
+            exc.close()
+        except Exception:
+            pass
+    except Exception as exc:
+        error_type = type(exc).__name__
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    result = {"status_code": status_code, "error_type": error_type, "elapsed_ms": elapsed_ms}
+    log.warning(
+        "Coinalyze root diagnostic probe status_code=%s error_type=%s elapsed_ms=%d",
+        status_code if status_code is not None else "none",
+        error_type or "none", elapsed_ms,
+    )
+    return result
+
+
 def _safe_document_title(value: Any, *, max_length: int = 120) -> str:
     """Sanitize and bound a page title before writing it to diagnostic logs."""
     text = re.sub(r"[\r\n\t]+", " ", str(value or "")).strip()
@@ -713,6 +769,7 @@ def _page_content_with_retry(
     retry_backoff_sec: float = 5.0,
     *,
     page_factory: Callable[[int], tuple[Any, Any]] | None = None,
+    browser_restart_factory: Callable[[int], tuple[Any, Any, Any]] | None = None,
     session_ref: dict[str, Any] | None = None,
     jitter_sec: float = 1.0,
     sleep: Callable[[float], None] | None = None,
@@ -743,7 +800,17 @@ def _page_content_with_retry(
         if attempt >= attempts:
             break
         _close_browser_session(session_ref)
-        if page_factory is not None:
+        if _is_timeout_exception(last_error) and browser_restart_factory is not None:
+            try:
+                new_browser, new_context, new_page = browser_restart_factory(attempt + 1)
+            except Exception as exc:
+                raise CoinalyzeError(
+                    "Не удалось перезапустить Chromium Coinalyze после таймаута навигации."
+                ) from exc
+            current_page = new_page
+            if session_ref is not None:
+                session_ref.update(browser=new_browser, context=new_context, page=new_page)
+        elif page_factory is not None:
             try:
                 new_context, new_page = page_factory(attempt + 1)
             except Exception as exc:
@@ -765,12 +832,24 @@ def _page_content_with_retry(
         jitter = random_uniform(0.0, jitter_sec) if jitter_sec else 0.0
         delay = base_delay + jitter
         log.warning(
-            "Coinalyze page load attempt %d/%d failed (%s); retrying in %.1fs with a fresh browser context",
+            "Coinalyze page load attempt %d/%d failed (%s); retrying in %.1fs with %s",
             attempt, attempts, type(last_error).__name__, delay,
+            (
+                "a fresh Chromium process"
+                if _is_timeout_exception(last_error) and browser_restart_factory is not None
+                else "a fresh browser context"
+            ),
         )
         if delay:
             sleep(delay)
-    # Do not include the Playwright exception text: it can contain the full URL/query.
+    # A single credential-free root request distinguishes a site-wide/network
+    # outage from a table-route stall. Never include the requested URL or exception text.
+    if last_error is not None and _is_timeout_exception(last_error):
+        _probe_coinalyze_root(timeout_seconds=10.0)
+        raise CoinalyzeTimeoutError(
+            f"Не удалось загрузить таблицу Coinalyze после {attempts} попыток "
+            f"(initial_timeout={timeout_ms}ms; retry_timeout={max(timeout_ms, 60_000)}ms): TimeoutError"
+        ) from last_error
     raise CoinalyzeError(
         f"Не удалось загрузить таблицу Coinalyze после {attempts} попыток "
         f"(initial_timeout={timeout_ms}ms; retry_timeout={max(timeout_ms, 60_000)}ms): "
@@ -1178,14 +1257,19 @@ def fetch_table(
     contract_type = "UNKNOWN"
 
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=headless, args=["--no-sandbox", "--disable-dev-shm-usage"])
+        browser_ref: dict[str, Any] = {
+            "browser": playwright.chromium.launch(
+                headless=headless, args=["--no-sandbox", "--disable-dev-shm-usage"]
+            )
+        }
+
         def create_browser_session(attempt_number: int) -> tuple[Any, Any]:
             # Keep request headers browser-native. Playwright's locale option
             # sets navigator.language and the Accept-Language request header;
             # Chromium generates Accept, Sec-Fetch-*, Sec-CH-UA and User-Agent
             # per resource. Do not hard-code these values: doing so can make
             # document and subresource headers inconsistent with the browser.
-            context = browser.new_context(
+            context = browser_ref["browser"].new_context(
                 locale="en-US",
                 timezone_id="Europe/Berlin",
                 viewport={"width": 1920, "height": 1080},
@@ -1200,12 +1284,28 @@ def fetch_table(
             _attach_navigation_diagnostics(page, attempt_number)
             return context, page
 
+        def restart_browser_session(attempt_number: int) -> tuple[Any, Any, Any]:
+            old_browser = browser_ref.get("browser")
+            if old_browser is not None:
+                try:
+                    old_browser.close()
+                except Exception:
+                    pass
+            new_browser = playwright.chromium.launch(
+                headless=headless, args=["--no-sandbox", "--disable-dev-shm-usage"]
+            )
+            browser_ref["browser"] = new_browser
+            new_context, new_page = create_browser_session(attempt_number)
+            return new_browser, new_context, new_page
+
         context, page = create_browser_session(1)
-        session_ref: dict[str, Any] = {"context": context, "page": page}
+        session_ref: dict[str, Any] = {"browser": browser_ref["browser"], "context": context, "page": page}
         try:
             first_html = _page_content_with_retry(
                 page, url, timeout_ms, attempts=page_attempts,
-                retry_backoff_sec=retry_backoff_sec, page_factory=create_browser_session,
+                retry_backoff_sec=retry_backoff_sec,
+                page_factory=create_browser_session,
+                browser_restart_factory=restart_browser_session,
                 session_ref=session_ref,
             )
             page = session_ref["page"]
@@ -1244,7 +1344,9 @@ def fetch_table(
                             page, next_url, timeout_ms,
                             attempts=page_attempts,
                             retry_backoff_sec=5.0,
-                            page_factory=create_browser_session, session_ref=session_ref,
+                            page_factory=create_browser_session,
+                            browser_restart_factory=restart_browser_session,
+                            session_ref=session_ref,
                         )
                         page = session_ref["page"]
                     except Exception as exc:
@@ -1269,7 +1371,9 @@ def fetch_table(
                             page, next_url, timeout_ms,
                             attempts=page_attempts,
                             retry_backoff_sec=5.0,
-                            page_factory=create_browser_session, session_ref=session_ref,
+                            page_factory=create_browser_session,
+                            browser_restart_factory=restart_browser_session,
+                            session_ref=session_ref,
                         )
                         page = session_ref["page"]
                     except Exception as exc:
@@ -1333,7 +1437,12 @@ def fetch_table(
                 log.info("Coinalyze page %d: parsed=%d added=%d unique_total=%d", page_no, len(page_rows), added, len(rows))
         finally:
             _close_browser_session(session_ref)
-            browser.close()
+            current_browser = browser_ref.get("browser")
+            if current_browser is not None:
+                try:
+                    current_browser.close()
+                except Exception:
+                    pass
 
     if contract_type == "ALL_CONTRACTS":
         log.warning("Coinalyze view is All Contracts; P1 expects Perpetual contracts")

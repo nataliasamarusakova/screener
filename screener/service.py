@@ -14,7 +14,9 @@ from .binance import (
     BinanceClient, BinanceCooldownActiveError, BinanceScanAbortError,
     BinanceDataError, SpotDataError, SpotMarketClient,
 )
-from .coinalyze import IncompleteUniverseError, ScrapeResult, fetch_table
+from .coinalyze import (
+    CoinalyzeTimeoutError, IncompleteUniverseError, ScrapeResult, fetch_table,
+)
 from .config import Settings
 from .metrics import EnrichedRow, analyze_universe
 from .models import Candle, ScenarioResult
@@ -2972,6 +2974,98 @@ def _archive_universe_candles_1h(
     return written
 
 
+def _maintain_active_positions_after_coinalyze_timeout(
+    settings: Settings, store: Store, *, dry_run: bool = False,
+) -> dict[str, Any]:
+    """Use Binance closed 1H candles only to monitor already ACTIVE alerts during a Coinalyze timeout."""
+    if dry_run:
+        return {"active_positions": 0, "cancellations_checked": 0, "signal_progress_records": 0, "notifications": []}
+
+    recipient_keys = [
+        key for chat_id in settings.telegram_chat_ids
+        if (key := _recipient_storage_key(str(chat_id), settings)) is not None
+    ]
+    active_states = store.active_notification_states(recipient_keys=recipient_keys)
+    if not active_states:
+        log.info("COINALYZE_TIMEOUT_MAINTENANCE_OK: no ACTIVE positions to monitor")
+        return {"active_positions": 0, "cancellations_checked": 0, "signal_progress_records": 0, "notifications": []}
+
+    binance = BinanceClient(
+        settings.binance_base_url,
+        settings.binance_request_interval_sec,
+        http_proxy=settings.binance_http_proxy,
+        vpn_enabled=settings.binance_vpn_enabled,
+    )
+    symbols = sorted({
+        str(item.get("event_group") or "").split("|", 1)[0].upper()
+        for item in active_states
+        if str(item.get("event_group") or "").split("|", 1)[0]
+    })
+    technical_by_symbol: dict[str, dict[str, Any]] = {}
+    candles_by_symbol: dict[str, list[Candle]] = {}
+    for symbol in symbols:
+        # Only the closed 1H series is needed for invalidation and progress;
+        # deliberately skip Coinalyze, 4H context, order book and entry analysis.
+        matching = [
+            item for item in active_states
+            if str(item.get("event_group") or "").split("|", 1)[0].upper() == symbol
+        ]
+        resolved_pair = str((matching[0].get("pair") if matching else None) or symbol).upper()
+        try:
+            candles = binance.fetch_candles(resolved_pair, "1h", 1000)
+        except BinanceScanAbortError:
+            # The outer run_scan_once handler persists Retry-After cooldowns.
+            raise
+        except Exception as exc:
+            # A single bad market-data request must not suppress cancellation
+            # checks for other ACTIVE symbols in this maintenance pass.
+            log.warning(
+                "Coinalyze-timeout maintenance: Binance 1H fetch failed for %s (%s); continuing",
+                resolved_pair, type(exc).__name__,
+            )
+            continue
+        candles_by_symbol[symbol] = candles
+        candles_by_symbol[resolved_pair] = candles
+        last = candles[-1] if candles else None
+        technical_by_symbol[symbol] = {
+            "binance_symbol": resolved_pair,
+            "last_closed_1h": ({
+                "open_time_ms": last.open_time_ms,
+                "close_time_ms": last.close_time_ms,
+                "open": last.open, "high": last.high, "low": last.low, "close": last.close,
+            } if last is not None else None),
+        }
+
+    # Empty results/rows prohibit new entries and reversals. _collect_notifications
+    # still evaluates persisted ACTIVE states for their own 1H invalidation levels.
+    notifications = _collect_notifications(
+        [], [], settings, store, False, False,
+        technical_by_symbol=technical_by_symbol,
+        candles_1h_by_symbol=candles_by_symbol,
+        binance_client=binance,
+    )
+    cancellations_checked = sum(
+        1 for item in active_states
+        if technical_by_symbol.get(str(item.get("event_group") or "").split("|", 1)[0].upper(), {}).get("last_closed_1h")
+    )
+    scanner_cfg = settings.p1.get("scanner", {})
+    progress_records = _record_signal_progress(
+        store, active_states, candles_by_symbol,
+        binance_client=binance,
+        resolve_ambiguous_with_5m=bool(scanner_cfg.get("resolve_ambiguous_with_5m", True)),
+    )
+    log.info(
+        "COINALYZE_TIMEOUT_MAINTENANCE_OK: active_positions=%d cancellations_checked=%d signal_progress_records=%d",
+        len(active_states), cancellations_checked, progress_records,
+    )
+    return {
+        "active_positions": len(active_states),
+        "cancellations_checked": cancellations_checked,
+        "signal_progress_records": int(progress_records),
+        "notifications": notifications or [],
+    }
+
+
 def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[str, Any]:
     use_dry_run = settings.dry_run if dry_run is None else dry_run
     store = Store(settings.data_dir, create_files=not use_dry_run)
@@ -2997,16 +3091,37 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
                 "skipping the scan to avoid extending an IP ban.",
                 retry_after_seconds=cooldown_remaining,
             )
-        scrape = fetch_table(
-            url=settings.coinalyze_url,
-            p_sid=settings.coinalyze_p_sid,
-            chat_sid=settings.coinalyze_chat_sid,
-            max_pages=settings.coinalyze_max_pages,
-            headless=settings.coinalyze_headless,
-            timeout_ms=settings.coinalyze_timeout_ms,
-            page_attempts=getattr(settings, "coinalyze_page_attempts", 3),
-            retry_backoff_sec=getattr(settings, "coinalyze_retry_backoff_sec", 3.0),
-        )
+        try:
+            scrape = fetch_table(
+                url=settings.coinalyze_url,
+                p_sid=settings.coinalyze_p_sid,
+                chat_sid=settings.coinalyze_chat_sid,
+                max_pages=settings.coinalyze_max_pages,
+                headless=settings.coinalyze_headless,
+                timeout_ms=settings.coinalyze_timeout_ms,
+                page_attempts=getattr(settings, "coinalyze_page_attempts", 3),
+                retry_backoff_sec=getattr(settings, "coinalyze_retry_backoff_sec", 3.0),
+            )
+        except CoinalyzeTimeoutError as exc:
+            maintenance = _maintain_active_positions_after_coinalyze_timeout(
+                settings, store, dry_run=use_dry_run,
+            )
+            if run_id is not None:
+                store.finish_run(
+                    run_id, 0, maintenance["cancellations_checked"],
+                    "COINALYZE_TIMEOUT_MAINTENANCE_OK", str(exc),
+                )
+            # This path intentionally does not write snapshots or poll_state.json.
+            return {
+                "status": "COINALYZE_TIMEOUT_MAINTENANCE_OK",
+                "rows": 0,
+                "contract_type": "UNKNOWN",
+                "results": [],
+                "notifications": maintenance.get("notifications", []),
+                "alert_guard": "COINALYZE_TIMEOUT_MAINTENANCE_ONLY",
+                "maintenance": maintenance,
+                "poll_state_updated": False,
+            }
         # Dry runs use the 4H duplicate-snapshot comparison but never mutate
         # the last-successful-live-poll marker.
         unchanged = (
