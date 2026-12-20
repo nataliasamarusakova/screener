@@ -491,12 +491,24 @@ def _is_retryable_browser_exception(exc: Exception) -> bool:
     return isinstance(exc, TimeoutError) or type(exc).__module__.startswith("playwright.")
 
 
+def _safe_document_title(value: Any, *, max_length: int = 120) -> str:
+    """Sanitize and bound a page title before writing it to diagnostic logs."""
+    text = re.sub(r"[\r\n\t]+", " ", str(value or "")).strip()
+    text = re.sub(r"https?://\S+", "[url]", text, flags=re.IGNORECASE)
+    text = re.sub(
+        r"(?i)\b(cookie|token|secret|authorization|session)\b(\s*[:=]\s*)[^\s]+",
+        r"\1\2[redacted]",
+        text,
+    )
+    return text[:max_length] or "<empty>"
+
+
 def _page_content(page: Any, url: str, timeout_ms: int) -> str:
     # Waiting for DOMContentLoaded can time out on pages with slow third-party
     # resources even after the document and table response have been committed.
     # Wait for the navigation commit, then for the actual data-bearing selector.
     try:
-        page.goto(url, wait_until="commit", timeout=timeout_ms)
+        response = page.goto(url, wait_until="commit", timeout=timeout_ms)
     except Exception as exc:
         if _is_retryable_browser_exception(exc):
             try:
@@ -509,9 +521,52 @@ def _page_content(page: Any, url: str, timeout_ms: int) -> str:
                     "COINALYZE_P_SID and COINALYZE_CHAT_SID in GitHub Secrets."
                 ) from exc
         raise
-    if "Attention Required" in page.content():
-        log.warning("Coinalyze anti-bot challenge detected; waiting before table readiness check")
-        page.wait_for_timeout(10_000)
+    response_status = getattr(response, "status", None)
+    if response_status == 403:
+        try:
+            document_title = _safe_document_title(page.title())
+        except Exception:
+            document_title = "<unavailable>"
+        log.warning("Coinalyze document returned HTTP 403; document_title=%r", document_title)
+
+        title_lower = document_title.lower()
+        hard_waf_markers = ("attention required", "sorry, you have been blocked")
+        # A "Just a moment" title is a JS challenge, not the hard-block page.
+        is_js_challenge = "just a moment" in title_lower
+        try:
+            document_html = page.content().lower() if not is_js_challenge else ""
+        except Exception:
+            document_html = ""
+        hard_waf_in_document = any(
+            marker in title_lower or marker in document_html for marker in hard_waf_markers
+        ) and not is_js_challenge
+        if hard_waf_in_document:
+            # A brief grace period permits a legitimate client-side redirect, but
+            # never spend the full table timeout on a confirmed WAF block page.
+            page.wait_for_timeout(2_000)
+            try:
+                page.wait_for_selector("tbody tr", timeout=3_000)
+            except Exception:
+                try:
+                    refreshed_title = _safe_document_title(page.title())
+                    refreshed_html = page.content().lower()
+                except Exception:
+                    refreshed_title = document_title
+                    refreshed_html = document_html
+                refreshed_lower = refreshed_title.lower()
+                still_hard_blocked = any(
+                    marker in refreshed_lower or marker in refreshed_html
+                    for marker in hard_waf_markers
+                ) and "just a moment" not in refreshed_lower
+                if still_hard_blocked:
+                    raise CoinalyzeError(
+                        "Coinalyze доступ заблокирован Cloudflare/WAF (HTTP 403; "
+                        f"document_title={refreshed_title!r}). Это не ошибка ожидания таблицы."
+                    )
+                # The page changed during the grace period (for example, a JS
+                # challenge redirect); fall through to the normal readiness wait.
+        elif is_js_challenge:
+            log.warning("Coinalyze returned a JavaScript challenge page (HTTP 403)")
     try:
         page.wait_for_selector("tbody tr", timeout=timeout_ms)
     except Exception as exc:
