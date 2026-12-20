@@ -588,6 +588,29 @@ def _attach_navigation_diagnostics(page: Any, attempt: int) -> None:
         except Exception:
             log.debug("Coinalyze document response diagnostics unavailable (attempt=%d)", attempt)
 
+    def on_request(request: Any) -> None:
+        try:
+            if getattr(request, "resource_type", None) != "document":
+                return
+            raw_headers = getattr(request, "headers", {}) or {}
+            allowed = (
+                "accept", "accept-language", "user-agent",
+                "sec-fetch-dest", "sec-fetch-mode", "sec-fetch-site",
+                "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform",
+                "upgrade-insecure-requests",
+            )
+            selected = {
+                key: _safe_header_value(raw_headers.get(key))
+                for key in allowed
+                if raw_headers.get(key) is not None
+            }
+            log.info(
+                "Coinalyze document request headers attempt=%d headers=%s",
+                attempt, selected,
+            )
+        except Exception:
+            log.debug("Coinalyze document request-header diagnostics unavailable (attempt=%d)", attempt)
+
     def on_request_failed(request: Any) -> None:
         try:
             if getattr(request, "resource_type", None) != "document":
@@ -605,6 +628,7 @@ def _attach_navigation_diagnostics(page: Any, attempt: int) -> None:
             log.debug("Coinalyze request-failure diagnostics unavailable (attempt=%d)", attempt)
 
     try:
+        page.on("request", on_request)
         page.on("response", on_response)
         page.on("requestfailed", on_request_failed)
     except AttributeError:
@@ -1101,10 +1125,18 @@ def fetch_table(
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=headless, args=["--no-sandbox", "--disable-dev-shm-usage"])
         def create_browser_session(attempt_number: int) -> tuple[Any, Any]:
+            # Keep request headers browser-native. Playwright's locale option
+            # sets navigator.language and the Accept-Language request header;
+            # Chromium generates Accept, Sec-Fetch-*, Sec-CH-UA and User-Agent
+            # per resource. Do not hard-code these values: doing so can make
+            # document and subresource headers inconsistent with the browser.
             context = browser.new_context(
                 locale="en-US",
                 timezone_id="Europe/Berlin",
                 viewport={"width": 1920, "height": 1080},
+                screen={"width": 1920, "height": 1080},
+                device_scale_factor=1,
+                color_scheme="light",
             )
             # Apply stealth before page creation on every replacement context.
             _apply_stealth(context)

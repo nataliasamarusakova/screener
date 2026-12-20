@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 import math
 import os
 from dataclasses import dataclass
@@ -8,7 +7,6 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-log = logging.getLogger(__name__)
 
 
 # P1 thresholds are kept with runtime code so GitHub Actions needs no external config file.
@@ -241,11 +239,6 @@ def load_settings(root: Path = ROOT) -> Settings:
     settings.p1.setdefault("scanner", {})["fetch_15m_context"] = _bool_env(
         "BINANCE_FETCH_15M_CONTEXT", False
     )
-    if settings.telegram_bot_token and settings.telegram_chat_ids and not settings.telegram_storage_hash_key:
-        log.warning(
-            "TELEGRAM_STORAGE_HASH_KEY is unset; recipient identity falls back to TELEGRAM_BOT_TOKEN. "
-            "Rotating the bot token can orphan persisted active-notification state; configure a stable dedicated key."
-        )
     if not settings.coinalyze_url:
         raise ValueError("Missing GitHub Secret COINALYZE_URL")
     if not settings.coinalyze_p_sid or not settings.coinalyze_chat_sid:
