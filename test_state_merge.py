@@ -401,3 +401,26 @@ def test_merge_state_merges_universe_candles_1h_idempotently_and_rejects_conflic
     _write_jsonl(remote / "universe_candles_1h" / "2026-12.jsonl", [conflict])
     with pytest.raises(ValueError, match="Conflicting universe 1H candle"):
         merge_state(remote, target)
+
+
+def test_merge_pre_send_rejections_keeps_first_duplicate_identity(tmp_path):
+    remote, local, target = tmp_path / "remote", tmp_path / "local", tmp_path / "target"
+    key = {
+        "contract_type": "PERPETUAL", "event_key": "BTC|SHORT A|event-1",
+        "recipient_key": "hmac-sha256:abc", "reason": "TRIGGER_LAG_OUT_OF_RANGE",
+        "last_closed_1h_open_time_ms": 123,
+    }
+    first = {**key, "rejected_at": "2026-12-01T00:00:00+00:00", "market_price": 100.0}
+    second = {**key, "rejected_at": "2026-12-01T00:00:02+00:00", "market_price": 101.0}
+    _write_jsonl(remote / "pre_send_rejections" / "2026-12.jsonl", [first])
+    _write_jsonl(local / "pre_send_rejections" / "2026-12.jsonl", [second])
+    for folder in (remote, local, target):
+        _write_jsonl(folder / "snapshots.jsonl", [])
+        _write_jsonl(folder / "market_rows.jsonl", [])
+        _write_jsonl(folder / "notifications.jsonl", [])
+    target.mkdir(exist_ok=True)
+    _write_jsonl(target / "pre_send_rejections" / "2026-12.jsonl", [first])
+
+    merge_state(local, target)
+    merged = [json.loads(line) for line in (target / "pre_send_rejections" / "2026-12.jsonl").read_text().splitlines()]
+    assert merged == [first]

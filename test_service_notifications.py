@@ -1119,10 +1119,12 @@ def test_higher_low_reentry_uses_confirmation_candle_after_cancellation(monkeypa
         quality_flags=[], status="CONFIRMED_SIGNAL",
         technical={
             "binance_symbol": "ALTUSDT",
+            "pre_send_market_price_at_ms": int(datetime.now(timezone.utc).timestamp() * 1000),
             "higher_low": {
                 "confirmed": True,
                 "previous_low": 1.10,
                 "latest_low": 1.20,
+                "atr14": 0.05,
                 "latest_open_time_ms": pivot_open,
                 "confirmation_open_time_ms": confirmation_open,
                 "confirmation_close_time_ms": confirmation_open + 60 * 60_000 - 1,
@@ -1186,6 +1188,7 @@ def test_higher_low_reentry_uses_confirmation_candle_after_cancellation(monkeypa
         "shadow_entry_execution_type": "TAKER",
         "shadow_exit_execution_type": "TAKER",
         "shadow_notional_usd": 1_000.0,
+        "p1": {"structure": {"pre_send_max_entry_delay_minutes": 1_000_000.0}},
     })()
     store = Store()
     outcomes = service._collect_notifications([result], enriched, settings, store, True, False)
@@ -2291,7 +2294,7 @@ def test_stop_distance_guard_blocks_micro_stop_and_allows_normal_stop():
     settings = SimpleNamespace(
         maker_fee_bps=2.0, taker_fee_bps=5.0,
         shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
-        p1={"structure": {"min_stop_distance_pct": 0.0, "max_round_trip_fee_r": 0.50}},
+        p1={"structure": {"min_stop_distance_pct": 0.30, "max_round_trip_fee_r": 0.33}},
     )
     micro = ScenarioResult(
         symbol="XAUT", name="XAUT", scenario="LONG A — Trend Continuation",
@@ -2303,20 +2306,35 @@ def test_stop_distance_guard_blocks_micro_stop_and_allows_normal_stop():
         direction="LONG", checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
         technical={"last_closed_1h": {"close": 100.0}, "trend_retest_long": {"level": 98.80}},
     )
+    pengu = ScenarioResult(
+        symbol="PENGU", name="PENGU", scenario="SHORT A — Trend Continuation",
+        direction="SHORT", checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={"last_closed_1h": {"close": 1.0}, "trend_retest_short": {"level": 1.002876}},
+    )
+    ok_pengu, rp_pengu, fee_pengu = _stop_distance_ok(pengu, settings, entry_price=1.0)
+    assert ok_pengu is False and rp_pengu == pytest.approx(0.2876) and fee_pengu > 0.33
+
     ok_micro, rp_micro, fee_micro = _stop_distance_ok(micro, settings)
     ok_norm, rp_norm, fee_norm = _stop_distance_ok(normal, settings)
     assert ok_micro is False and rp_micro == pytest.approx(0.06) and fee_micro > 0.50
     assert ok_norm is True and rp_norm == pytest.approx(1.2) and fee_norm < 0.10
 
-    # The historical MONUSDT 0.3995% stop is not rejected by an arbitrary
-    # 0.50% floor; only actual fee drag is evaluated.
+    # The historical MONUSDT 0.3995% stop clears the 0.30% floor and fee-R cap.
     mon = ScenarioResult(
         symbol="MON", name="MON", scenario="LONG A — Trend Continuation",
         direction="LONG", checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
         technical={"last_closed_1h": {"close": 0.00751}, "trend_retest_long": {"level": 0.00748}},
     )
     ok_mon, rp_mon, fee_mon = _stop_distance_ok(mon, settings)
-    assert ok_mon is True and rp_mon == pytest.approx(0.3994673768) and fee_mon < 0.50
+    assert ok_mon is True and rp_mon == pytest.approx(0.3994673768) and fee_mon < 0.33
+
+    sui = ScenarioResult(
+        symbol="SUI", name="SUI", scenario="SHORT A — Trend Continuation",
+        direction="SHORT", checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={"last_closed_1h": {"close": 100.0}, "trend_retest_short": {"level": 100.6019}},
+    )
+    ok_sui, rp_sui, fee_sui = _stop_distance_ok(sui, settings, entry_price=100.0)
+    assert ok_sui is True and rp_sui == pytest.approx(0.6019) and fee_sui < 0.50
 
 
 def test_5m_intrabar_disambiguation_resolves_wick_exits_and_caches_complete_hour(tmp_path):
@@ -3035,3 +3053,796 @@ def test_signal_progress_abort_persists_positive_binance_cooldown():
         context="signal-progress measurement",
     ) is False
     assert store.values == [321]
+
+
+def test_pre_send_guard_structure_atr_fallback_for_short_e():
+    from screener.models import Candle, ScenarioResult
+    from screener.service import _structure_atr14
+
+    candles = [
+        Candle(i * 3_600_000, (i + 1) * 3_600_000 - 1,
+               100.0, 102.0 + (i % 2), 98.0 - (i % 2), 100.0,
+               1.0, 100.0, 1)
+        for i in range(20)
+    ]
+    result = ScenarioResult(
+        symbol="BTCUSDT", name="BTC", scenario="SHORT E — Failed Short Squeeze",
+        direction="SHORT", checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={"failed_breakout_rejection": {"confirmed": True, "failed_level": 101.0}, "_candles_1h": candles},
+    )
+    assert _structure_atr14(result) is not None
+    assert _structure_atr14(result) > 0
+
+
+def test_pre_send_trigger_lag_uses_confirmation_and_retest_anchors():
+    from screener.models import ScenarioResult
+    from screener.service import _trigger_to_entry_lag_bars
+
+    hour = 3_600_000
+    last_close = 100 * hour - 1
+    long_a = ScenarioResult(
+        symbol="A", name="A", scenario="LONG A", direction="LONG", checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={"trend_retest_long": {"retest_open_time_ms": 98 * hour},
+                   "last_closed_1h": {"close_time_ms": last_close}},
+    )
+    long_b = ScenarioResult(
+        symbol="B", name="B", scenario="LONG B", direction="LONG", checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={"higher_low": {"confirmation_close_time_ms": 99 * hour - 1},
+                   "last_closed_1h": {"close_time_ms": last_close}},
+    )
+    assert _trigger_to_entry_lag_bars(long_a) == 1
+    assert _trigger_to_entry_lag_bars(long_b) == 1
+
+
+def test_pre_send_guard_rejection_uses_separate_structured_logger_not_notifications(tmp_path, caplog):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from screener.metrics import analyze_universe
+    from screener.models import MarketRow, ScenarioResult
+    from screener.service import _pre_send_price_guard
+    from screener.storage import Store
+
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    hour_open = (now_ms // 3_600_000) * 3_600_000 - 3_600_000
+    market = MarketRow(symbol="PENGUUSDT", name="PENGU", price=1.0)
+    rows, _ = analyze_universe([market], {"thresholds": {}})
+    result = ScenarioResult(
+        symbol="PENGUUSDT", name="PENGU", scenario="SHORT A — Trend Continuation",
+        direction="SHORT", checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={
+            "pre_send_market_price": 1.0, "pre_send_market_price_at_ms": hour_open + 3_599_999 + 10 * 60_000,
+            "trend_retest_short": {"level": 1.00288, "retest_open_time_ms": hour_open, "atr14": 0.005},
+            "last_closed_1h": {"open_time_ms": hour_open, "close_time_ms": hour_open + 3_599_999, "close": 1.0},
+        },
+    )
+    store = Store(tmp_path / "separate-guard-log")
+    settings = SimpleNamespace(
+        maker_fee_bps=2.0, taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        p1={"structure": {"min_stop_distance_pct": 0.30, "max_round_trip_fee_r": 0.33, "pre_send_min_extension_atr": 0.35}},
+    )
+    with caplog.at_level("WARNING", logger="screener.pre_send_guard"):
+        assert _pre_send_price_guard(result, rows[0], settings, binance_client=None, fetched_at=None) is False
+    assert any("STOP_DISTANCE_OR_FEE_DRAG_VIOLATION" in record.message for record in caplog.records)
+    assert store.notifications_path.read_text(encoding="utf-8") == ""
+
+
+@pytest.mark.parametrize(
+    "drift,expected",
+    [(-0.50, True), (0.40, True), (-0.501, False), (0.401, False)],
+)
+def test_pre_send_guard_drift_r_boundaries(drift, expected):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from screener.metrics import analyze_universe
+    from screener.models import MarketRow, ScenarioResult
+    from screener.service import _pre_send_price_guard
+
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    close_ms = now_ms - 10 * 60_000
+    hour_open = close_ms - (close_ms % 3_600_000)
+    close_ms = hour_open + 3_599_999
+    quote_ms = close_ms + 10 * 60_000
+    market = MarketRow(symbol="BTCUSDT", name="BTC", price=100.0)
+    rows, _ = analyze_universe([market], {"thresholds": {}})
+    last_close = 100.0 - drift * 0.5
+    result = ScenarioResult(
+        symbol="BTCUSDT", name="BTC", scenario="LONG A — Trend Continuation",
+        direction="LONG", checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={
+            "pre_send_market_price": 100.0,
+            "pre_send_market_price_at_ms": quote_ms,
+            "trend_retest_long": {"level": 99.5, "atr14": 0.5, "retest_open_time_ms": hour_open},
+            "last_closed_1h": {"open_time_ms": hour_open, "close_time_ms": close_ms, "close": last_close},
+        },
+    )
+    settings = SimpleNamespace(
+        maker_fee_bps=2.0, taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        p1={"structure": {
+            "min_stop_distance_pct": 0.30, "max_round_trip_fee_r": 0.33,
+            "pre_send_min_extension_atr": 0.35,
+            "pre_send_max_extension_atr": 1.25,
+            "pre_send_min_drift_r": -0.5, "pre_send_max_drift_r": 0.4,
+            "pre_send_max_entry_delay_minutes": 45,
+            "pre_send_max_trigger_lag_bars": 1,
+        }},
+    )
+    result.technical["pre_send_market_price_at_ms"] = close_ms + 10 * 60_000
+    accepted = _pre_send_price_guard(result, rows[0], settings, binance_client=None, fetched_at=None)
+    assert accepted is expected
+
+
+def test_pre_send_guard_extension_stop_delay_and_lag_boundaries():
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from screener.metrics import analyze_universe
+    from screener.models import MarketRow, ScenarioResult
+    from screener.service import _pre_send_price_guard
+
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    market = MarketRow(symbol="BTCUSDT", name="BTC", price=100.0)
+    rows, _ = analyze_universe([market], {"thresholds": {}})
+    settings = SimpleNamespace(
+        maker_fee_bps=2.0, taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        p1={"structure": {
+            "min_stop_distance_pct": 0.30, "max_round_trip_fee_r": 0.33,
+            "pre_send_min_extension_atr": 0.35,
+            "pre_send_max_extension_atr": 1.25,
+            "pre_send_min_drift_r": -0.5, "pre_send_max_drift_r": 0.4,
+            "pre_send_max_entry_delay_minutes": 45,
+            "pre_send_max_trigger_lag_bars": 1,
+        }},
+    )
+
+    def make_result(*, stop_pct=0.5, extension=1.25, delay=45, lag=1, atr_value=None):
+        close_ms = now_ms - int(delay * 60_000)
+        open_ms = close_ms - 3_599_999
+        level = 100.0 * (1.0 - stop_pct / 100.0)
+        atr_value = (100.0 - level) / extension if atr_value is None else atr_value
+        return ScenarioResult(
+            symbol="BTCUSDT", name="BTC", scenario="LONG A — Trend Continuation",
+            direction="LONG", checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+            technical={
+                "pre_send_market_price": 100.0,
+                "pre_send_market_price_at_ms": now_ms,
+                "trend_retest_long": {"level": level, "atr14": atr_value, "retest_open_time_ms": open_ms - lag * 3_600_000},
+                "last_closed_1h": {"open_time_ms": open_ms, "close_time_ms": close_ms, "close": 100.0},
+            },
+        )
+
+    assert _pre_send_price_guard(make_result(), rows[0], settings, binance_client=None, fetched_at=None) is True
+    assert _pre_send_price_guard(make_result(extension=1.251), rows[0], settings, binance_client=None, fetched_at=None) is False
+    assert _pre_send_price_guard(make_result(stop_pct=0.299, extension=1.0), rows[0], settings, binance_client=None, fetched_at=None) is False
+    assert _pre_send_price_guard(make_result(delay=45.01), rows[0], settings, binance_client=None, fetched_at=None) is False
+    assert _pre_send_price_guard(make_result(lag=2), rows[0], settings, binance_client=None, fetched_at=None) is False
+
+
+def test_pre_send_guard_fails_closed_when_structure_atr_is_missing():
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from screener.metrics import analyze_universe
+    from screener.models import MarketRow, ScenarioResult
+    from screener.service import _pre_send_price_guard
+
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    hour_open = (now_ms // 3_600_000) * 3_600_000 - 3_600_000
+    market = MarketRow(symbol="BTCUSDT", name="BTC", price=100.0)
+    rows, _ = analyze_universe([market], {"thresholds": {}})
+    result = ScenarioResult(
+        symbol="BTCUSDT", name="BTC", scenario="SHORT E — Failed Short Squeeze",
+        direction="SHORT", checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={
+            "pre_send_market_price": 100.0, "pre_send_market_price_at_ms": now_ms,
+            "failed_breakout_rejection": {"failed_level": 101.0},
+            "last_closed_1h": {"open_time_ms": hour_open, "close_time_ms": hour_open + 3_599_999, "close": 100.0},
+        },
+    )
+    settings = SimpleNamespace(
+        maker_fee_bps=2.0, taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        p1={"structure": {}},
+    )
+    assert _pre_send_price_guard(result, rows[0], settings, binance_client=None, fetched_at=None) is False
+    assert result.technical["pre_send_guard_rejection"]["reason"] == "STRUCTURE_ATR_OR_LEVEL_UNAVAILABLE"
+
+
+def test_pre_send_guard_uses_fresh_binance_quote_for_live_extension():
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from screener.metrics import analyze_universe
+    from screener.models import MarketRow, ScenarioResult
+    from screener.service import _pre_send_price_guard
+
+    now = datetime.now(timezone.utc)
+    now_ms = int(now.timestamp() * 1000)
+    hour_open = (now_ms // 3_600_000) * 3_600_000 - 3_600_000
+    market = MarketRow(symbol="BTCUSDT", name="BTC", price=100.0)
+    rows, _ = analyze_universe([market], {"thresholds": {}})
+    result = ScenarioResult(
+        symbol="BTCUSDT", name="BTC", scenario="LONG A — Trend Continuation",
+        direction="LONG", checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={
+            "binance_symbol": "BTCUSDT",
+            "pre_send_market_price": 100.0,  # stale cached reference is not used for live checks
+            "pre_send_market_price_at_ms": now_ms,
+            "trend_retest_long": {"level": 99.0, "atr14": 2.0, "retest_open_time_ms": hour_open},
+            "last_closed_1h": {
+                "open_time_ms": hour_open, "close_time_ms": hour_open + 3_599_999,
+                "close": 102.0,
+            },
+        },
+    )
+
+    class FreshQuote:
+        def fetch_book_ticker(self, _symbol):
+            return {
+                "best_bid": 101.9, "best_ask": 102.0,
+                "fetched_at_utc": now.isoformat(),
+            }
+
+    settings = SimpleNamespace(
+        maker_fee_bps=2.0, taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        p1={"structure": {
+            "min_stop_distance_pct": 0.30, "max_round_trip_fee_r": 0.33,
+            "pre_send_min_extension_atr": 0.35,
+            "pre_send_max_extension_atr": 1.25,
+            "pre_send_min_drift_r": -0.5, "pre_send_max_drift_r": 0.4,
+            "pre_send_max_entry_delay_minutes": 45,
+            "pre_send_max_trigger_lag_bars": 1,
+        }},
+    )
+    assert _pre_send_price_guard(
+        result, rows[0], settings, binance_client=FreshQuote(), fetched_at=now,
+    ) is False
+    assert result.technical["pre_send_guard_rejection"]["reason"] == "LIVE_EXTENSION_ATR_OUT_OF_RANGE"
+    assert result.technical["pre_send_guard_rejection"]["market_price"] == 102.0
+
+@pytest.mark.parametrize("extension,expected", [(0.349, False), (0.350, True)])
+def test_pre_send_live_min_extension_boundary(extension, expected):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from screener.metrics import analyze_universe
+    from screener.models import MarketRow, ScenarioResult
+    from screener.service import _pre_send_price_guard
+
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    close_ms = now_ms - 10 * 60_000
+    open_ms = close_ms - 3_599_999
+    rows, _ = analyze_universe([MarketRow(symbol="BTCUSDT", name="BTC", price=100.0)], {"thresholds": {}})
+    level = 99.5
+    result = ScenarioResult(
+        symbol="BTCUSDT", name="BTC", scenario="LONG A — Trend Continuation", direction="LONG",
+        checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={
+            "pre_send_market_price": 100.0, "pre_send_market_price_at_ms": close_ms + 10 * 60_000,
+            "trend_retest_long": {"level": level, "atr14": (100.0 - level) / extension, "retest_open_time_ms": open_ms},
+            "last_closed_1h": {"open_time_ms": open_ms, "close_time_ms": close_ms, "close": 100.0},
+        },
+    )
+    settings = SimpleNamespace(
+        maker_fee_bps=2.0, taker_fee_bps=5.0, shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        p1={"structure": {"min_stop_distance_pct": 0.30, "max_round_trip_fee_r": 0.33,
+            "pre_send_min_extension_atr": 0.35, "pre_send_max_extension_atr": 1.25,
+            "pre_send_max_entry_delay_minutes": 45, "pre_send_max_retest_trigger_lag_bars": 3,
+            "pre_send_max_trigger_lag_bars": 1}},
+    )
+    assert _pre_send_price_guard(result, rows[0], settings, binance_client=None, fetched_at=None) is expected
+    if not expected:
+        assert result.technical["pre_send_guard_rejection"]["reason"] == "LIVE_EXTENSION_ATR_OUT_OF_RANGE"
+
+
+@pytest.mark.parametrize("lag,expected", [(3, True), (4, False)])
+def test_pre_send_retest_trigger_lag_boundary(lag, expected):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from screener.metrics import analyze_universe
+    from screener.models import MarketRow, ScenarioResult
+    from screener.service import _pre_send_price_guard
+
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    close_ms = now_ms - 10 * 60_000
+    open_ms = close_ms - 3_599_999
+    rows, _ = analyze_universe([MarketRow(symbol="BTCUSDT", name="BTC", price=100.0)], {"thresholds": {}})
+    result = ScenarioResult(
+        symbol="BTCUSDT", name="BTC", scenario="LONG A — Trend Continuation", direction="LONG",
+        checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={
+            "pre_send_market_price": 100.0, "pre_send_market_price_at_ms": close_ms + 10 * 60_000,
+            "trend_retest_long": {"level": 99.5, "atr14": 0.5, "retest_open_time_ms": open_ms - lag * 3_600_000},
+            "last_closed_1h": {"open_time_ms": open_ms, "close_time_ms": close_ms, "close": 100.0},
+        },
+    )
+    settings = SimpleNamespace(
+        maker_fee_bps=2.0, taker_fee_bps=5.0, shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        p1={"structure": {"min_stop_distance_pct": 0.30, "max_round_trip_fee_r": 0.33,
+            "pre_send_min_extension_atr": 0.35, "pre_send_max_extension_atr": 1.25,
+            "pre_send_max_entry_delay_minutes": 45, "pre_send_max_retest_trigger_lag_bars": 3,
+            "pre_send_max_trigger_lag_bars": 1}},
+    )
+    assert _pre_send_price_guard(result, rows[0], settings, binance_client=None, fetched_at=None) is expected
+
+
+@pytest.mark.parametrize("lag,expected", [(1, True), (2, False)])
+def test_pre_send_higher_low_trigger_lag_boundary(lag, expected):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from screener.metrics import analyze_universe
+    from screener.models import MarketRow, ScenarioResult
+    from screener.service import _pre_send_price_guard
+
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    close_ms = now_ms - 10 * 60_000
+    open_ms = close_ms - 3_599_999
+    rows, _ = analyze_universe([MarketRow(symbol="BTCUSDT", name="BTC", price=100.0)], {"thresholds": {}})
+    result = ScenarioResult(
+        symbol="BTCUSDT", name="BTC", scenario="LONG B — Spot Accumulation", direction="LONG",
+        checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={
+            "pre_send_market_price": 100.0, "pre_send_market_price_at_ms": close_ms + 10 * 60_000,
+            "higher_low": {"latest_low": 99.5, "atr14": 0.5, "confirmation_close_time_ms": close_ms - lag * 3_600_000},
+            "last_closed_1h": {"open_time_ms": open_ms, "close_time_ms": close_ms, "close": 100.0},
+        },
+    )
+    settings = SimpleNamespace(
+        maker_fee_bps=2.0, taker_fee_bps=5.0, shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        p1={"structure": {"min_stop_distance_pct": 0.30, "max_round_trip_fee_r": 0.33,
+            "pre_send_min_extension_atr": 0.35, "pre_send_max_extension_atr": 1.25,
+            "pre_send_max_entry_delay_minutes": 45, "pre_send_max_hl_trigger_lag_bars": 1,
+            "pre_send_max_trigger_lag_bars": 1}},
+    )
+    assert _pre_send_price_guard(result, rows[0], settings, binance_client=None, fetched_at=None) is expected
+
+
+def test_pre_send_short_e_uses_atr_from_real_failed_breakout_payload_without_candles():
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from screener.metrics import analyze_universe
+    from screener.models import Candle, MarketRow, ScenarioResult
+    from screener.structure import failed_breakout_rejection
+    from screener.service import _pre_send_price_guard
+
+    candles = [Candle(i * 3_600_000, (i + 1) * 3_600_000 - 1, 99.0, 100.0, 97.0, 98.0, 1, 1, 1) for i in range(20)]
+    candles[-2] = Candle(candles[-2].open_time_ms, candles[-2].close_time_ms, 99.0, 103.0, 100.0, 102.0, 1, 1, 1)
+    candles[-1] = Candle(candles[-1].open_time_ms, candles[-1].close_time_ms, 103.0, 103.0, 98.0, 99.0, 1, 1, 1)
+    import screener.structure as structure
+    original = structure.confirmed_pivots
+    structure.confirmed_pivots = lambda *_a, **_k: ([(2, 100.0)], [])
+    try:
+        trigger = failed_breakout_rejection(candles, left=1, right=1, lookback=30)
+    finally:
+        structure.confirmed_pivots = original
+    assert trigger["confirmed"] is True and trigger["atr14"] > 0
+
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    close_ms = now_ms - 10 * 60_000
+    open_ms = close_ms - 3_599_999
+    rows, _ = analyze_universe([MarketRow(symbol="BTCUSDT", name="BTC", price=98.5)], {"thresholds": {}})
+    result = ScenarioResult(
+        symbol="BTCUSDT", name="BTC", scenario="SHORT E — Failed Short Squeeze", direction="SHORT",
+        checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={
+            "pre_send_market_price": 98.5, "pre_send_market_price_at_ms": close_ms + 10 * 60_000,
+            "failed_breakout_rejection": {**trigger, "failure_open_time_ms": open_ms},
+            "last_closed_1h": {"open_time_ms": open_ms, "close_time_ms": close_ms, "close": 98.5},
+        },
+    )
+    settings = SimpleNamespace(
+        maker_fee_bps=2.0, taker_fee_bps=5.0, shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        p1={"structure": {"min_stop_distance_pct": 0.30, "max_round_trip_fee_r": 0.33,
+            "pre_send_min_extension_atr": 0.35, "pre_send_max_extension_atr": 1.25,
+            "pre_send_max_entry_delay_minutes": 45, "pre_send_max_trigger_lag_bars": 1}},
+    )
+    assert _pre_send_price_guard(result, rows[0], settings, binance_client=None, fetched_at=None) is True
+    assert "_candles_1h" not in result.technical
+
+
+def test_pre_send_guard_clears_stale_diagnostics_on_pass_and_reject():
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from screener.metrics import analyze_universe
+    from screener.models import MarketRow, ScenarioResult
+    from screener.service import _pre_send_price_guard
+
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    close_ms = now_ms - 10 * 60_000
+    open_ms = close_ms - 3_599_999
+    rows, _ = analyze_universe([MarketRow(symbol="BTCUSDT", name="BTC", price=100.0)], {"thresholds": {}})
+    settings = SimpleNamespace(
+        maker_fee_bps=2.0, taker_fee_bps=5.0, shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        p1={"structure": {"min_stop_distance_pct": 0.30, "max_round_trip_fee_r": 0.33,
+            "pre_send_min_extension_atr": 0.35, "pre_send_max_extension_atr": 1.25,
+            "pre_send_max_entry_delay_minutes": 45, "pre_send_max_retest_trigger_lag_bars": 3,
+            "pre_send_max_trigger_lag_bars": 1}},
+    )
+
+    def result(extension):
+        return ScenarioResult(
+            symbol="BTCUSDT", name="BTC", scenario="LONG A — Trend Continuation", direction="LONG",
+            checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+            technical={
+                "pre_send_market_price": 100.0, "pre_send_market_price_at_ms": close_ms + 10 * 60_000,
+                "pre_send_guard_rejection": {"reason": "STALE"},
+                "pre_send_guard_metrics": {"live_extension_atr": -1},
+                "trend_retest_long": {"level": 99.5, "atr14": 0.5 / extension, "retest_open_time_ms": open_ms},
+                "last_closed_1h": {"open_time_ms": open_ms, "close_time_ms": close_ms, "close": 100.0},
+            },
+        )
+
+    passed = result(1.0)
+    assert _pre_send_price_guard(passed, rows[0], settings, binance_client=None, fetched_at=None) is True
+    assert "pre_send_guard_rejection" not in passed.technical
+    rejected = result(0.2)
+    assert _pre_send_price_guard(rejected, rows[0], settings, binance_client=None, fetched_at=None) is False
+    assert "pre_send_guard_metrics" not in rejected.technical
+
+
+@pytest.mark.parametrize("lag,expected", [(3, True), (4, False)])
+def test_pre_send_short_c_retest_lag_boundary(lag, expected):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from screener.metrics import analyze_universe
+    from screener.models import MarketRow, ScenarioResult
+    from screener.service import _pre_send_price_guard
+
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    close_ms = now_ms - 10 * 60_000
+    open_ms = close_ms - 3_599_999
+    rows, _ = analyze_universe([MarketRow(symbol="BTCUSDT", name="BTC", price=100.0)], {"thresholds": {}})
+    result = ScenarioResult(
+        symbol="BTCUSDT", name="BTC", scenario="SHORT C — Bearish Structure Break", direction="SHORT",
+        checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={
+            "pre_send_market_price": 100.0, "pre_send_market_price_at_ms": close_ms + 10 * 60_000,
+            "trend_retest_short": {"retest_open_time_ms": open_ms - lag * 3_600_000, "atr14": 0.5},
+            "bearish_structure_break": {"level": 100.5, "atr14": 0.5},
+            "last_closed_1h": {"open_time_ms": open_ms, "close_time_ms": close_ms, "close": 100.0},
+        },
+    )
+    settings = SimpleNamespace(
+        maker_fee_bps=2.0, taker_fee_bps=5.0, shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        p1={"structure": {
+            "min_stop_distance_pct": 0.30, "max_round_trip_fee_r": 0.33,
+            "pre_send_min_extension_atr": 0.35, "pre_send_max_extension_atr": 1.25,
+            "pre_send_max_entry_delay_minutes": 45, "pre_send_max_retest_trigger_lag_bars": 3,
+            "pre_send_max_trigger_lag_bars": 1,
+        }},
+    )
+    assert _pre_send_price_guard(result, rows[0], settings, binance_client=None, fetched_at=None) is expected
+    if not expected:
+        assert result.technical["pre_send_guard_rejection"]["reason"] == "TRIGGER_LAG_OUT_OF_RANGE"
+
+
+def test_oi_gate_shadow_has_three_thresholds_and_unknown_is_nonfatal():
+    from screener.service import _oi_gate_shadow
+
+    thresholds = {"oi_4h_alt_pct": 1.0, "oi_4h_major_pct": 0.3}
+    unknown = _oi_gate_shadow(None, "ALTUSDT", thresholds, 0.4)
+    assert unknown["shadow_status"] == "UNKNOWN"
+    assert unknown["shadow_pass_at_threshold"] is None
+    assert unknown["shadow_pass_0_5_pct"] is None
+    assert unknown["shadow_pass_positive"] is None
+
+    unavailable = _oi_gate_shadow({
+        "oi_history_status": "STALE", "oi_change_base_4h_status": "AVAILABLE",
+        "oi_change_base_4h_pct": 1.5,
+    }, "ALTUSDT", thresholds, 0.4)
+    assert unavailable["shadow_status"] == "UNKNOWN"
+
+    available = _oi_gate_shadow({
+        "oi_history_status": "AVAILABLE", "oi_change_base_4h_status": "AVAILABLE",
+        "oi_change_base_4h_pct": 0.7,
+    }, "ALTUSDT", thresholds, 0.4)
+    assert available["shadow_status"] == "AVAILABLE"
+    assert available["shadow_pass_at_threshold"] is False
+    assert available["shadow_pass_0_5_pct"] is True
+    assert available["shadow_pass_positive"] is True
+    assert available["production_pass"] is False
+    assert "candidate_observations" in available["coverage_note"]
+
+
+def test_preliminary_candidates_add_short_d_wait_bounce_only_in_remaining_slots(monkeypatch):
+    import screener.service as service
+    from screener.models import Check, MarketRow, ScenarioResult
+
+    markets = [
+        MarketRow(symbol="MAINUSDT_PERP", name="MAIN", price=1, volume24_usd=100, oi_usd=10),
+        MarketRow(symbol="WBHIGHUSDT_PERP", name="WBHIGH", price=1, volume24_usd=300, oi_usd=20),
+        MarketRow(symbol="WBLOWUSDT_PERP", name="WBLOW", price=1, volume24_usd=200, oi_usd=30),
+        MarketRow(symbol="WBFLAGUSDT_PERP", name="WBFLAG", price=1, volume24_usd=400, oi_usd=40),
+    ]
+    enriched, stats = analyze_universe(markets, {"thresholds": {}})
+
+    class FakeStore:
+        def active_notification_states(self, **_kwargs):
+            return [{"event_group": "ACTIVEUSDT_PERP|LONG A|LONG"}]
+        def recent_symbol_history(self, *_args, **_kwargs):
+            return []
+        def symbol_history_is_current(self, *_args, **_kwargs):
+            return True
+        def spot_sequence_status(self, *_args, **_kwargs):
+            return False
+
+    def fake_evaluate(row, *_args, **_kwargs):
+        if row.symbol.startswith("MAIN"):
+            return [ScenarioResult(
+                symbol=row.symbol, name=row.market.name, scenario="LONG A", direction="LONG",
+                checks=[Check("table", True, "yes", "yes")], quality_flags=[],
+                status="WAITING_FOR_1H_BREAKOUT_RETEST",
+            )]
+        flags = ["bad quality"] if row.symbol.startswith("WBFLAG") else []
+        return [ScenarioResult(
+            symbol=row.symbol, name=row.market.name, scenario="SHORT D — Weak Bounce", direction="SHORT",
+            checks=[Check("table", True, "yes", "yes")], quality_flags=flags, status="WAIT_BOUNCE",
+        )]
+
+    monkeypatch.setattr(service, "evaluate_scenarios", fake_evaluate)
+    settings = SimpleNamespace(
+        p1={"scenario": {}, "scanner": {"max_chart_candidates": 3, "max_wait_bounce_chart_candidates": 5}},
+        telegram_chat_ids=[],
+    )
+    selected = service._preliminary_candidate_symbols(enriched, stats, settings, FakeStore())
+    assert selected == {"ACTIVEUSDT_PERP", "MAINUSDT_PERP", "WBHIGHUSDT_PERP"}
+
+
+def test_oi_change_4h_uses_nearby_historical_base_and_usd_points():
+    from screener.service import _oi_change_4h
+
+    hour = 3_600_000
+    records = [
+        {"timestamp": 6 * hour, "sumOpenInterest": "100", "sumOpenInterestValue": "10000"},
+        {"timestamp": 6 * hour + 5 * 60_000, "sumOpenInterest": "101", "sumOpenInterestValue": "10100"},
+        {"timestamp": 10 * hour, "sumOpenInterest": "110", "sumOpenInterestValue": "11000"},
+    ]
+    assert _oi_change_4h(records, "sumOpenInterest") == pytest.approx(10.0)
+    assert _oi_change_4h(records, "sumOpenInterestValue") == pytest.approx(10.0)
+    stale_reference = [records[0], records[-1]]
+    stale_reference[0] = {**stale_reference[0], "timestamp": 5 * hour}
+    assert _oi_change_4h(stale_reference, "sumOpenInterest") is None
+
+
+@pytest.mark.parametrize(
+    "meta,expected_quality,expected_count",
+    [
+        ({"raw_valid_count": 30, "contiguous_count": 30, "gap_truncated": False,
+          "gap_left_open_time_ms": None, "gap_right_open_time_ms": None}, "SHORT_HISTORY", 30),
+        ({"raw_valid_count": 80, "contiguous_count": 50, "gap_truncated": True,
+          "gap_left_open_time_ms": 10, "gap_right_open_time_ms": 20}, "INSUFFICIENT_AFTER_GAP", 50),
+    ],
+)
+def test_technical_records_contiguous_1h_tail_quality(meta, expected_quality, expected_count):
+    from types import SimpleNamespace
+    from screener.models import Candle
+    from screener.service import _technical_for_symbol
+
+    def candles(count, duration):
+        return [
+            Candle(i * duration, (i + 1) * duration - 1,
+                   100.0, 102.0 + (i % 2), 98.0 - (i % 2), 100.0,
+                   1.0, 100.0, 1)
+            for i in range(count)
+        ]
+
+    class FakeClient:
+        last_candle_fetch_meta = {("BTCUSDT", "1h"): meta}
+        def resolve_symbol(self, _symbol):
+            return "BTCUSDT"
+        def fetch_candles(self, _symbol, interval, _limit):
+            return candles(60 if interval == "4h" else expected_count,
+                           4 * 3_600_000 if interval == "4h" else 3_600_000)
+
+    settings = SimpleNamespace(
+        p1={"structure": {}, "scanner": {"fetch_15m_context": False}},
+        binance_kline_limit=100, binance_fetch_orderbook=False,
+        maker_fee_bps=2.0, taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER", shadow_notional_usd=1000.0,
+    )
+    technical = _technical_for_symbol(FakeClient(), "BTCUSDT", settings)
+    assert technical["candles_1h_count"] == expected_count
+    assert technical["candle_quality_1h"] == expected_quality
+
+
+def test_technical_marks_mock_without_candle_metadata_unknown():
+    from types import SimpleNamespace
+    from screener.models import Candle
+    from screener.service import _technical_for_symbol
+
+    class FakeClient:
+        def resolve_symbol(self, _symbol):
+            return "BTCUSDT"
+        def fetch_candles(self, _symbol, interval, _limit):
+            duration = 4 * 3_600_000 if interval == "4h" else 3_600_000
+            return [Candle(i * duration, (i + 1) * duration - 1,
+                            100.0, 102.0, 98.0, 100.0, 1.0, 100.0, 1) for i in range(60)]
+
+    settings = SimpleNamespace(
+        p1={"structure": {}, "scanner": {"fetch_15m_context": False}},
+        binance_kline_limit=100, binance_fetch_orderbook=False,
+        maker_fee_bps=2.0, taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER", shadow_notional_usd=1000.0,
+    )
+    technical = _technical_for_symbol(FakeClient(), "BTCUSDT", settings)
+    assert technical["candles_1h_count"] == 60
+    assert technical["candle_quality_1h"] == "UNKNOWN"
+
+
+def test_technical_marks_stale_1h_fetch_as_stale_not_contiguous():
+    from types import SimpleNamespace
+    from screener.models import Candle
+    from screener.service import _technical_for_symbol
+
+    class FakeClient:
+        def resolve_symbol(self, _symbol):
+            return "BTCUSDT"
+
+        def fetch_candles(self, _symbol, interval, _limit):
+            if interval == "1h":
+                raise RuntimeError("Stale 1h candles for BTCUSDT")
+            return [
+                Candle(i * 4 * 3_600_000, (i + 1) * 4 * 3_600_000 - 1,
+                       100.0, 102.0, 98.0, 100.0, 1.0, 100.0, 1)
+                for i in range(60)
+            ]
+
+    settings = SimpleNamespace(
+        p1={"structure": {}, "scanner": {"fetch_15m_context": False}},
+        binance_kline_limit=100, binance_fetch_orderbook=False,
+        maker_fee_bps=2.0, taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER", shadow_notional_usd=1000.0,
+    )
+    technical = _technical_for_symbol(FakeClient(), "BTCUSDT", settings)
+    assert technical["candle_quality_1h"] == "STALE"
+    assert technical["candles_1h_count"] == 0
+
+
+def test_reversal_pre_send_guard_rejection_is_persisted_with_reversal_metadata(monkeypatch, tmp_path):
+    from datetime import datetime, timezone
+    import screener.service as service
+    from screener.models import MarketRow, ScenarioResult
+    from screener.metrics import analyze_universe
+    from screener.storage import Store
+
+    symbol = "BTCUSDT_PERP.A"
+    market = MarketRow(symbol=symbol, name="Bitcoin", price=100.0)
+    rows, _ = analyze_universe([market], {"thresholds": {}})
+    result = ScenarioResult(
+        symbol=symbol, name="Bitcoin", scenario="LONG A — Trend Continuation",
+        direction="LONG", checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={
+            "binance_symbol": "BTCUSDT",
+            "last_closed_1h": {
+                "open_time_ms": 1_800_000_000_000,
+                "close_time_ms": 1_800_000_000_000 + 3_600_000 - 1,
+                "close": 102.0,
+            },
+        },
+    )
+
+    class FakeTelegram:
+        configured = True
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+    monkeypatch.setattr(service, "TelegramClient", FakeTelegram)
+    monkeypatch.setattr(service, "_has_required_confirmation", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(
+        service, "_notification_identity",
+        lambda _result: (f"{symbol}|LONG A|LONG", "new-event-key", "new-fingerprint", 99.0),
+    )
+    monkeypatch.setattr(service, "_event_invalidated", lambda *_args, **_kwargs: (True, 101.0, 102.0))
+
+    def reject_guard(candidate, *_args, **_kwargs):
+        candidate.technical["pre_send_guard_rejection"] = {
+            "rejected_at": datetime.now(timezone.utc).isoformat(),
+            "symbol": candidate.symbol, "scenario": candidate.scenario,
+            "scenario_code": "LONG A", "direction": "LONG",
+            "reason": "TRIGGER_LAG_OUT_OF_RANGE", "market_price": 102.0,
+        }
+        return False
+
+    monkeypatch.setattr(service, "_pre_send_price_guard", reject_guard)
+    settings = SimpleNamespace(
+        telegram_bot_token="bot-secret", telegram_storage_hash_key="storage-secret",
+        telegram_chat_ids=["123456789"],
+    )
+    store = Store(tmp_path / "data")
+    recipient_key = service._recipient_storage_key("123456789", settings)
+    store.record_notification(
+        "old-event-key", recipient_key=recipient_key, contract_type="PERPETUAL",
+        event_group=f"{symbol}|SHORT A", fingerprint="old-fingerprint",
+        event_state="ACTIVE", direction="SHORT", invalidation_level=101.0,
+        pair="BTCUSDT", scenario_code="SHORT_A", delivery_status="SENT",
+        entry_reference_1h_open_time_ms=1_799_996_400_000,
+    )
+
+    outcomes = service._collect_notifications(
+        [result], rows, settings, store, True, False, contract_type="PERPETUAL",
+    )
+
+    assert outcomes and outcomes[0]["type"] == "reversal"
+    assert outcomes[0]["reason"] == "PRE_SEND_PRICE_GUARD"
+    records = store.pre_send_rejections()
+    assert len(records) == 1
+    assert records[0]["event_key"] == "new-event-key"
+    assert records[0]["contract_type"] == "PERPETUAL"
+    assert records[0]["is_reversal"] is True
+    assert records[0]["recipient_key"] == recipient_key
+    assert records[0]["last_closed_1h_open_time_ms"] == 1_800_000_000_000
+    assert records[0]["recipient_key"] != "123456789"
+
+
+def test_universe_candle_archive_logs_symbol_and_error_type(tmp_path, caplog):
+    from datetime import datetime, timezone
+    from screener.models import MarketRow
+    from screener.service import _archive_universe_candles_1h
+    from screener.storage import Store
+
+    enriched, _ = analyze_universe([MarketRow(symbol="FAILUSDT_PERP", name="FAIL", price=1.0)], {"thresholds": {}})
+
+    class BrokenBinance:
+        def resolve_symbol(self, _symbol):
+            raise RuntimeError("exchange metadata unavailable")
+
+    with caplog.at_level("WARNING", logger="screener.service"):
+        _archive_universe_candles_1h(
+            Store(tmp_path / "data"), BrokenBinance(), enriched, {}, {},
+            as_of=datetime.now(timezone.utc),
+        )
+    assert any(
+        "coinalyze_symbol=FAILUSDT_PERP" in item.message
+        and "error_type=RuntimeError" in item.message
+        and "exchange metadata unavailable" in item.message
+        for item in caplog.records
+    )
+
+
+def test_collect_notifications_persists_guard_rejection_with_hmac_recipient_only(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    import screener.service as service
+    from screener.models import MarketRow, ScenarioResult
+    from screener.storage import Store
+
+    market = MarketRow(symbol="BTCUSDT", name="BTC", price=100.0)
+    enriched, _ = analyze_universe([market], {"thresholds": {}})
+    result = ScenarioResult(
+        symbol="BTCUSDT", name="BTC", scenario="SHORT A — Trend Continuation", direction="SHORT",
+        checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={"last_closed_1h": {"open_time_ms": 123}},
+    )
+
+    class FakeTelegram:
+        configured = True
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+    monkeypatch.setattr(service, "TelegramClient", FakeTelegram)
+    monkeypatch.setattr(service, "_has_required_confirmation", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(service, "_notification_identity", lambda _result: ("BTC|SHORT A|SHORT", "event-1", "fp", 99.0))
+    def reject_guard(candidate, *_args, **_kwargs):
+        candidate.technical["pre_send_guard_rejection"] = {
+            "rejected_at": datetime.now(timezone.utc).isoformat(),
+            "symbol": candidate.symbol, "scenario": candidate.scenario,
+            "scenario_code": "SHORT A", "direction": "SHORT",
+            "reason": "TRIGGER_LAG_OUT_OF_RANGE", "market_price": 100.0,
+        }
+        return False
+    monkeypatch.setattr(service, "_pre_send_price_guard", reject_guard)
+
+    store = Store(tmp_path / "data")
+    settings = SimpleNamespace(
+        telegram_bot_token="bot-secret", telegram_storage_hash_key="storage-secret",
+        telegram_chat_ids=["123456789"],
+    )
+    service._collect_notifications([result], enriched, settings, store, True, False)
+
+    records = store.pre_send_rejections()
+    assert len(records) == 1
+    assert records[0]["event_key"] == "event-1"
+    assert records[0]["contract_type"] == "PERPETUAL"
+    assert records[0]["is_reversal"] is False
+    assert records[0]["recipient_key"].startswith("hmac-sha256:")
+    assert records[0]["recipient_key"] != "123456789"
+    serialized = (store.pre_send_rejections_dir / f"{datetime.now(timezone.utc):%Y-%m}.jsonl").read_text()
+    assert "123456789" not in serialized

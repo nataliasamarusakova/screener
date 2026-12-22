@@ -574,7 +574,7 @@ def test_breakout_retest_is_rejected_after_four_bars_even_when_lookback_is_eight
 
     result = structure.breakout_and_retest(
         values, "LONG", left=1, right=1, lookback=30,
-        retest_lookback=8, retest_max_age_bars=3,
+        retest_lookback=8, retest_max_age_bars=3, max_extension_atr=2.0,
     )
 
     assert result["confirmed"] is False
@@ -599,7 +599,7 @@ def test_breakout_retest_age_three_is_still_valid(monkeypatch):
 
     result = structure.breakout_and_retest(
         values, "LONG", left=1, right=1, lookback=30,
-        retest_lookback=8, retest_max_age_bars=3,
+        retest_lookback=8, retest_max_age_bars=3, max_extension_atr=2.0,
     )
 
     assert result["confirmed"] is True
@@ -636,9 +636,161 @@ def test_short_breakout_retest_is_rejected_after_four_bars(monkeypatch):
 
     result = structure.breakout_and_retest(
         values, "SHORT", left=1, right=1, lookback=30,
-        retest_lookback=8, retest_max_age_bars=3,
+        retest_lookback=8, retest_max_age_bars=3, max_extension_atr=2.0,
     )
 
     assert result["confirmed"] is False
     assert result["retest_age_bars"] == 4
     assert "too old" in result["reason"].lower()
+
+
+def test_long_retest_ignores_higher_pivot_created_after_breakout(monkeypatch):
+    import screener.structure as structure
+
+    values = [
+        candle(0, 99, 97, 98), candle(1, 99, 97, 98),
+        candle(2, 100, 98, 99),       # broken level pivot H1=100
+        candle(3, 106, 101, 104),     # breakout close above H1; later impulse high H2
+        candle(4, 105, 102, 103),
+        candle(5, 106, 102, 104),     # H2=106 forms after breakout
+        candle(6, 102, 99.8, 101.5),  # first retest of H1
+        candle(7, 103, 101.0, 102),   # one bar after retest, not a second touch
+    ]
+    monkeypatch.setattr(structure, "confirmed_pivots", lambda *_args, **_kwargs: ([(2, 100.0), (5, 106.0)], []))
+    monkeypatch.setattr(structure, "atr", lambda *_args, **_kwargs: 2.0)
+
+    result = structure.breakout_and_retest(values, "LONG", left=1, right=2, max_extension_atr=2.0)
+
+    assert result["confirmed"] is True
+    assert result["breakout_open_time_ms"] == values[3].open_time_ms
+    assert result["retest_open_time_ms"] == values[6].open_time_ms
+
+
+def test_long_retest_remains_blocked_by_unbroken_pivot_formed_before_breakout(monkeypatch):
+    import screener.structure as structure
+
+    values = [
+        candle(0, 99, 97, 98), candle(1, 99, 97, 98),
+        candle(2, 100, 98, 99),
+        candle(3, 106, 98, 99.5),  # wick forms higher pivot without breaking H1 on close
+        candle(4, 105, 98, 99),
+        candle(5, 104, 101, 102),  # right=2 confirms the higher pivot at breakout close
+        candle(6, 103, 100.8, 102),  # breakout after the higher pivot is known
+        candle(7, 102, 99.8, 101.5),
+        candle(8, 103, 101.0, 102),
+    ]
+    monkeypatch.setattr(structure, "confirmed_pivots", lambda *_args, **_kwargs: ([(2, 100.0), (3, 106.0)], []))
+    monkeypatch.setattr(structure, "atr", lambda *_args, **_kwargs: 2.0)
+
+    blocked = structure.breakout_and_retest(
+        values, "LONG", left=1, right=2, max_extension_atr=2.0,
+        long_pivot_policy="pre_breakout_only",
+    )
+    room_variant = structure.breakout_and_retest(values, "LONG", left=1, right=2, max_extension_atr=2.0)
+
+    assert blocked["confirmed"] is False
+    # 6 points of room / 2 ATR = 3 ATR, so the default nearest-room policy permits it.
+    assert room_variant["confirmed"] is True
+
+
+def test_retest_age_one_rejects_strong_opposite_closing_candle(monkeypatch):
+    import screener.structure as structure
+
+    values = [
+        candle(0, 99, 97, 98), candle(1, 99, 97, 98),
+        candle(2, 100, 98, 99), candle(3, 103, 100.8, 102),
+        candle(4, 104, 102, 103), candle(5, 101, 99.5, 100.5),
+        candle(6, 103, 98.5, 99.0),  # bearish body, close in bottom 11%
+    ]
+    monkeypatch.setattr(structure, "confirmed_pivots", lambda *_args, **_kwargs: ([(2, 100.0)], []))
+    monkeypatch.setattr(structure, "atr", lambda *_args, **_kwargs: 2.0)
+
+    result = structure.breakout_and_retest(values, "LONG", left=1, right=1, max_extension_atr=2.0)
+
+    assert result["confirmed"] is False
+
+
+def test_higher_low_age_three_and_extension_cap_are_explicit(monkeypatch):
+    import screener.structure as structure
+
+    values = [candle(i, 110 + (i % 3), 90 + (i % 3), 100 + (i % 3)) for i in range(12)]
+    for i in range(9, 12):
+        values[i] = Candle(values[i].open_time_ms, values[i].close_time_ms, 96.0, 98.0, 96.0, 97.0, 1, 1, 1)
+    monkeypatch.setattr(structure, "confirmed_pivots", lambda *_args, **_kwargs: ([], [(1, 90.0), (8, 95.0)]))
+    monkeypatch.setattr(structure, "atr", lambda *_args, **_kwargs: 2.0)
+    values[-1] = Candle(values[-1].open_time_ms, values[-1].close_time_ms, 96.0, 97.0, 95.5, 96.5, 1, 1, 1)
+
+    fresh = structure.higher_low(values, left=1, right=2, max_age_bars=3, max_extension_atr=1.25)
+    stale = structure.higher_low(values, left=1, right=2, max_age_bars=2, max_extension_atr=1.25)
+
+    assert fresh["age_bars"] == 3 and fresh["confirmed"] is True
+    assert stale["confirmed"] is False and "stale" in stale["reason"].lower()
+
+
+def test_nearest_resistance_room_blocks_when_headroom_is_below_half_atr(monkeypatch):
+    import screener.structure as structure
+
+    values = [
+        candle(0, 99, 97, 98), candle(1, 99, 97, 98),
+        candle(2, 100, 98, 99), candle(3, 100.8, 98, 99.5),
+        candle(4, 100.7, 98, 99), candle(5, 100.6, 98, 99),
+        candle(6, 103, 99.5, 100.5), candle(7, 101, 99.8, 100.4),
+        candle(8, 100.6, 100.1, 100.3),
+    ]
+    monkeypatch.setattr(structure, "confirmed_pivots", lambda *_args, **_kwargs: ([(2, 100.0), (3, 100.8)], []))
+    monkeypatch.setattr(structure, "atr", lambda *_args, **_kwargs: 2.0)
+
+    result = structure.breakout_and_retest(values, "LONG", left=1, right=2, max_extension_atr=2.0)
+
+    assert result["confirmed"] is False
+
+
+def test_nearest_resistance_room_checks_headroom_from_latest_close(monkeypatch):
+    import screener.structure as structure
+
+    values = [
+        candle(0, 99, 97, 98), candle(1, 99, 97, 98),
+        candle(2, 100, 98, 99),
+        candle(3, 101.5, 99.0, 99.5),
+        candle(4, 102.0, 99.0, 99.6),  # pre-breakout resistance at 102
+        candle(5, 101.5, 99.0, 99.7),
+        candle(6, 103.0, 100.5, 101.2),  # breakout
+        candle(7, 101.5, 99.8, 101.0),  # retest
+        candle(8, 102.0, 100.5, 101.9),  # only 0.05 ATR below resistance
+    ]
+    monkeypatch.setattr(structure, "confirmed_pivots", lambda *_args, **_kwargs: ([(2, 100.0), (4, 102.0)], []))
+    monkeypatch.setattr(structure, "atr", lambda *_args, **_kwargs: 2.0)
+
+    result = structure.breakout_and_retest(values, "LONG", left=1, right=1, max_extension_atr=2.0)
+    assert result["confirmed"] is False
+
+
+def test_nearest_resistance_room_ignores_resistance_broken_on_last_candle(monkeypatch):
+    import screener.structure as structure
+
+    values = [
+        candle(0, 99, 97, 98), candle(1, 99, 97, 98),
+        candle(2, 100, 98, 99),
+        candle(3, 101.5, 99.0, 99.5),
+        candle(4, 102.0, 99.0, 99.6),
+        candle(5, 101.5, 99.0, 99.7),
+        candle(6, 103.0, 100.5, 101.2),
+        candle(7, 101.5, 99.8, 101.0),
+        candle(8, 103.0, 101.0, 102.1),  # closes through resistance
+    ]
+    monkeypatch.setattr(structure, "confirmed_pivots", lambda *_args, **_kwargs: ([(2, 100.0), (4, 102.0)], []))
+    monkeypatch.setattr(structure, "atr", lambda *_args, **_kwargs: 2.0)
+
+    result = structure.breakout_and_retest(values, "LONG", left=1, right=1, max_extension_atr=2.0)
+    assert result["confirmed"] is True
+
+
+def test_all_short_structure_detectors_return_atr14_when_history_is_sufficient():
+    from screener.structure import atr, bearish_structure_break, failed_breakout_rejection, weak_bounce_rejection
+
+    values = [candle(i, 99.0, 97.0, 98.0) for i in range(30)]
+    expected = atr(values)
+    assert expected is not None and expected > 0
+    assert abs(bearish_structure_break(values)["atr14"] - expected) < 1e-12
+    assert abs(weak_bounce_rejection(values)["atr14"] - expected) < 1e-12
+    assert abs(failed_breakout_rejection(values)["atr14"] - expected) < 1e-12

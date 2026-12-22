@@ -1066,3 +1066,26 @@ def test_candidate_observation_rejects_mismatched_row_count(tmp_path):
             "contract_type": "PERPETUAL", "row_count": 2,
             "watch_symbol_count": 1, "symbols": [],
         })
+
+
+def test_pre_send_rejection_journal_deduplicates_and_prunes(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    store = Store(tmp_path / "data")
+    now = datetime.now(timezone.utc)
+    base = {
+        "contract_type": "PERPETUAL", "event_key": "BTC|SHORT A|1", "recipient_key": "hmac-sha256:abc",
+        "reason": "TRIGGER_LAG_OUT_OF_RANGE", "last_closed_1h_open_time_ms": 123,
+        "rejected_at": now.isoformat(), "market_price": 100.0,
+    }
+    assert store.record_pre_send_rejection(base) is True
+    assert store.record_pre_send_rejection({**base, "rejected_at": (now + timedelta(seconds=1)).isoformat(), "market_price": 101.0}) is False
+    assert len(store.pre_send_rejections()) == 1
+    assert not (tmp_path / "data" / "pre_send_rejections" / "raw_chat_id.jsonl").exists()
+
+    old = {**base, "event_key": "ETH|SHORT A|2", "last_closed_1h_open_time_ms": 456,
+           "rejected_at": (now - timedelta(days=120)).isoformat()}
+    store.record_pre_send_rejection(old)
+    deleted = store.prune(pre_send_rejections_retention_days=90)
+    assert deleted["pre_send_rejections_deleted"] == 1
+    assert len(store.pre_send_rejections()) == 1

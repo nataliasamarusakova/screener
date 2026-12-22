@@ -641,3 +641,28 @@ def test_every_implemented_scenario_persists_nonempty_not_met_diagnostics():
             assert isinstance(payload["failed_checks"], list)
             assert isinstance(payload["unknown_checks"], list)
             assert payload["diagnostic_status"] in {"FAILED", "UNKNOWN", "NO_CHECKS"}
+
+
+def test_long_a_optional_4h_bullish_gate_is_unknown_without_ema_history():
+    # The 4H EMA veto is an opt-in research flag; missing 4H history must not
+    # silently become bullish when the flag is enabled.
+    from screener.scenarios import evaluate_scenarios
+    from screener.metrics import analyze_universe
+    from screener.models import MarketRow
+
+    market = MarketRow(
+        symbol="BTCUSDT", name="BTC", price=100.0, chg24_pct=3.0,
+        market_cap_usd=1_000_000_000, volume24_usd=100_000_000,
+        oi_usd=100_000_000, oi_chg4h_pct=0.5, oi_chg24_pct=1.0,
+        fr_oiw_pct=0.001, ls_ratio_1d=1.2,
+        futures_imbalance_4h=2.0, spot_imbalance_4h=2.0,
+    )
+    rows, stats = analyze_universe([market], {"thresholds": {"strong_flow_min_rows": 1}})
+    p1 = {"thresholds": {"strong_flow_min_rows": 1}, "structure": {"long_retest_require_bullish_4h": True}}
+    results = evaluate_scenarios(
+        rows[0], stats, p1,
+        technical={"trend_retest_long": {"confirmed": True}, "context_4h": {}},
+    )
+    long_a = next(item for item in results if item.scenario.startswith("LONG A"))
+    check = next(item for item in long_a.checks if item.name == "4H EMA20/EMA50 bullish context")
+    assert check.passed is None

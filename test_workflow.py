@@ -62,6 +62,8 @@ def test_workflow_queues_pending_runs_and_does_not_commit_per_run_journal():
     assert workflow.count('for journal in signal_evaluations signal_outcomes') == 3
     assert 'git add "data/$journal/"' in workflow
     assert 'git add -A data/candidate_observations/' in workflow
+    assert 'git add -A data/pre_send_rejections/' in workflow
+    assert 'data/pre_send_rejections' in workflow
     assert 'cp -a "data/$journal/." "$state_backup/$journal/"' in workflow
     assert 'rm -rf "$state_backup/$journal"' in workflow
     assert 'copy_candidate_observations_daily "data/candidate_observations" "$state_backup/candidate_observations"' in workflow
@@ -211,3 +213,14 @@ def test_coinalyze_ci_uses_headed_chromium_under_xvfb_and_checks_headless_marker
 def test_coinalyze_headless_environment_default_remains_true():
     source = (Path(__file__).resolve().parent / "screener/config.py").read_text()
     assert '_bool_env("COINALYZE_HEADLESS", True)' in source
+
+
+def test_pre_send_rejection_journal_is_backed_up_before_remote_hard_reset():
+    workflow = (Path(__file__).resolve().parent / ".github/workflows/screener.yml").read_text()
+    backup = workflow.index(
+        'cp -a data/pre_send_rejections/. "$state_backup/pre_send_rejections/"'
+    )
+    reset = workflow.index("git reset --hard FETCH_HEAD")
+    assert backup < reset
+    assert 'mkdir -p "$state_backup/pre_send_rejections"' in workflow[:reset]
+    assert 'git add -A data/pre_send_rejections/' in workflow

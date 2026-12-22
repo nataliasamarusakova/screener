@@ -43,8 +43,9 @@ def _recipient_key():
 
 def _confirmed_result(row, direction: str, scenario_code: str, *, level: float, close: float):
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-    hour_open = (now_ms // 3_600_000) * 3_600_000 - 3_600_000
-    four_hour_open = (now_ms // 14_400_000) * 14_400_000 - 14_400_000
+    close_time_ms = now_ms - 10 * 60_000
+    hour_open = close_time_ms - 3_599_999
+    four_hour_open = (close_time_ms // 14_400_000) * 14_400_000 - 14_400_000
     is_long = direction == "LONG"
     scenario = (
         "LONG A — Trend Continuation" if scenario_code == "LONG A"
@@ -53,9 +54,9 @@ def _confirmed_result(row, direction: str, scenario_code: str, *, level: float, 
     )
     trigger_key = "trend_retest_long" if scenario_code == "LONG A" else "weak_bounce_rejection"
     trigger = (
-        {"confirmed": True, "level": level, "retest_open_time_ms": hour_open - 3_600_000}
+        {"confirmed": True, "level": level, "atr14": 0.02, "retest_open_time_ms": hour_open}
         if scenario_code == "LONG A"
-        else {"confirmed": True, "resistance": level, "rejection_open_time_ms": hour_open - 3_600_000}
+        else {"confirmed": True, "resistance": level, "atr14": 0.02, "rejection_open_time_ms": hour_open - 3_600_000}
     )
     context_4h = {
         "last_close": close,
@@ -68,9 +69,10 @@ def _confirmed_result(row, direction: str, scenario_code: str, *, level: float, 
     technical = {
         "binance_symbol": "FILUSDT",
         trigger_key: trigger,
+        "pre_send_market_price_at_ms": close_time_ms + 10 * 60_000,
         "last_closed_1h": {
             "open_time_ms": hour_open,
-            "close_time_ms": hour_open + 3_600_000 - 1,
+            "close_time_ms": close_time_ms,
             "open": close, "high": close + 0.01, "low": close - 0.01, "close": close,
         },
         "context_4h": context_4h,
@@ -750,6 +752,7 @@ def test_retryable_reversal_failure_does_not_fall_through_to_separate_cancellati
     store = Store(tmp_path / "retryable-reversal")
     _activate_short(store, row, level=0.7659)
     opposite = _confirmed_result(row, "LONG", "LONG A", level=0.765, close=0.766)
+    opposite.technical["trend_retest_long"]["atr14"] = 0.001
 
     outcomes = _collect_notifications([opposite], rows, _settings(), store, True, False)
 
@@ -793,7 +796,8 @@ def test_retryable_new_signal_delivery_is_not_persisted_as_sent_and_can_retry(tm
     rows = _enriched()
     row = rows[0]
     store = Store(tmp_path / "retry-new-signal")
-    result = _confirmed_result(row, "LONG", "LONG A", level=0.764, close=0.766)
+    result = _confirmed_result(row, "LONG", "LONG A", level=0.760, close=0.766)
+    result.technical["trend_retest_long"]["atr14"] = 0.006
     identity = service._notification_identity(result)
     assert identity is not None
     event_key = identity[1]

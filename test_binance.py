@@ -169,11 +169,18 @@ def test_binance_candles_reject_malformed_ohlc_and_stale_series(monkeypatch):
         raise AssertionError("A malformed candle must not be silently compressed out of the series")
 
     stale_rows, _ = _valid_closed_klines("1h", latest_age_intervals=2)
+    client.last_candle_fetch_meta[("BTCUSDT", "1h")] = {
+        "raw_valid_count": 100, "contiguous_count": 100, "gap_truncated": False,
+        "gap_left_open_time_ms": None, "gap_right_open_time_ms": None,
+    }
     monkeypatch.setattr(client, "_get_json", lambda *_args, **_kwargs: stale_rows)
     try:
         client.fetch_candles("BTCUSDT", "1h")
     except BinanceDataError as exc:
         assert "Stale 1h candles" in str(exc)
+        # The stale response's own metadata may remain, but the prior fetch's
+        # sentinel values must not leak into this request.
+        assert client.last_candle_fetch_meta[("BTCUSDT", "1h")]["raw_valid_count"] == 21
     else:
         raise AssertionError("Stale chart data must fail closed")
 
@@ -752,3 +759,41 @@ def test_spot_candles_raise_explicit_data_gap_instead_of_truncating(monkeypatch)
     with pytest.raises(SpotDataError, match="DATA_GAP"):
         client.fetch_candles("ALTUSDT", "5m", limit=12, start_time_ms=start,
                              end_time_ms=start + 900_000)
+
+
+def test_binance_candle_fetch_metadata_reports_gap_and_contiguous_tail(monkeypatch):
+    client = BinanceClient("https://fapi.binance.com", min_interval_sec=0)
+    monkeypatch.setattr(client, "resolve_symbol", lambda _: "BTCUSDT")
+    rows, _ = _valid_closed_klines("1h", count=100)
+    removed = rows.pop(5)
+    monkeypatch.setattr(client, "_get_json", lambda *_args, **_kwargs: rows)
+
+    candles = client.fetch_candles("BTCUSDT", "1h")
+
+    meta = client.last_candle_fetch_meta[("BTCUSDT", "1h")]
+    assert len(candles) == meta["contiguous_count"] == 94
+    assert meta["raw_valid_count"] == 99
+    assert meta["gap_truncated"] is True
+    assert meta["gap_left_open_time_ms"] == removed[0] - 3_600_000
+    assert meta["gap_right_open_time_ms"] == removed[0] + 3_600_000
+
+
+def test_binance_candle_fetch_clears_previous_metadata_before_network_error(monkeypatch):
+    client = BinanceClient("https://fapi.binance.com", min_interval_sec=0)
+    monkeypatch.setattr(client, "resolve_symbol", lambda _symbol: "BTCUSDT")
+    client.last_candle_fetch_meta[("BTCUSDT", "1h")] = {
+        "raw_valid_count": 100, "contiguous_count": 100, "gap_truncated": False,
+        "gap_left_open_time_ms": None, "gap_right_open_time_ms": None,
+    }
+
+    def fail_request(*_args, **_kwargs):
+        raise RuntimeError("network unavailable")
+
+    monkeypatch.setattr(client, "_get_json", fail_request)
+    try:
+        client.fetch_candles("BTCUSDT", "1h")
+    except RuntimeError as exc:
+        assert "network unavailable" in str(exc)
+    else:
+        raise AssertionError("Network failure should propagate")
+    assert ("BTCUSDT", "1h") not in client.last_candle_fetch_meta
