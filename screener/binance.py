@@ -100,6 +100,7 @@ class BinanceClient:
         self.session.headers.update({"Accept": "application/json", "User-Agent": f"Market-Screener/{__version__}"})
         self._last_request = 0.0
         self._lock = threading.Lock()
+        self.last_candle_fetch_meta: dict[tuple[str, str], dict[str, Any]] = {}
         self._symbols: set[str] | None = None
         self._ip_banned = False
         self._ip_ban_retry_after: float | None = None
@@ -404,6 +405,10 @@ class BinanceClient:
             params["startTime"] = int(start_time_ms)
         if end_time_ms is not None:
             params["endTime"] = int(end_time_ms)
+        # Never let metadata from an earlier successful fetch describe this
+        # request if the network/API call below fails.
+        with self._lock:
+            self.last_candle_fetch_meta.pop((resolved, interval), None)
         rows = self._get_json("/fapi/v1/klines", params)
         if not isinstance(rows, list):
             raise BinanceDataError(f"Unexpected Binance klines response for {resolved}/{interval}")
@@ -448,17 +453,28 @@ class BinanceClient:
             # malformed rows are omitted; continuity is evaluated on the latest tail below.
             if sane and candle.close_time_ms < now_ms:
                 candles.append(candle)
+        raw_valid_count = len(candles)
         candles.sort(key=lambda c: c.open_time_ms)
         unique = {c.open_time_ms: c for c in candles}
         result = [unique[k] for k in sorted(unique)]
-        # Older history can contain exchange/data-provider gaps. Keep only the
-        # latest continuous segment: a gap before this segment must not discard
-        # otherwise valid recent chart data, but no gap inside the analysis tail
-        # may be silently compressed.
+        # Keep the latest continuous segment for indicators, while retaining
+        # metadata about the discarded prefix for diagnostics/shadow analysis.
         last_gap = next((idx for idx in range(len(result) - 1, 0, -1)
                          if result[idx].open_time_ms - result[idx - 1].open_time_ms != duration_ms), None)
+        gap_left = result[last_gap - 1].open_time_ms if last_gap is not None else None
+        gap_right = result[last_gap].open_time_ms if last_gap is not None else None
+        gap_truncated = last_gap is not None
         if last_gap is not None:
             result = result[last_gap:]
+        meta = {
+            "raw_valid_count": raw_valid_count,
+            "contiguous_count": len(result),
+            "gap_truncated": gap_truncated,
+            "gap_left_open_time_ms": gap_left,
+            "gap_right_open_time_ms": gap_right,
+        }
+        with self._lock:
+            self.last_candle_fetch_meta[(resolved, interval)] = meta
         if len(result) < minimum:
             raise BinanceDataError(
                 f"Only {len(result)} consecutive valid closed {interval} candles for {resolved}; need at least {minimum}"

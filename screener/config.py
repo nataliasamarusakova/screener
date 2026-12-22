@@ -53,10 +53,9 @@ DEFAULT_P1_CONFIG: dict[str, Any] = {
         "swing_left_bars": 2,
         "swing_right_bars": 2,
         "pivot_lookback_bars": 60,
-        # A higher-low trigger must use a swing formed within the last 24 closed 1H bars.
-        "higher_low_max_age_bars": 24,
-        # Initial ATR guardrails from the audit; verify against forward results
-        # before tightening or relaxing these defaults.
+        # With right=2, age=3 permits the confirmation candle plus one later
+        # closed bar. The live guard separately caps higher-low lag at one bar.
+        "higher_low_max_age_bars": 3,
         "higher_low_min_rise_atr": 0.25,
         "higher_low_max_extension_atr": 2.0,
         "retest_lookback_bars": 8,
@@ -65,23 +64,39 @@ DEFAULT_P1_CONFIG: dict[str, Any] = {
         "retest_max_age_bars": 3,
         "retest_atr_tolerance": 0.25,
         "retest_max_extension_atr": 2.0,
+        # Ignore pivots formed/confirmed after the breakout. A pre-existing
+        # unbroken resistance blocks only when less than 0.5 ATR headroom remains.
+        "long_retest_pivot_policy": "nearest_resistance_room",
+        "retest_adverse_body_ratio": 0.50,
+        "retest_adverse_close_position": 0.33,
+        # Optional 4H trend veto remains OFF until a sufficiently long 4H
+        # history is available for a meaningful EMA20/EMA50 calculation.
+        "long_retest_require_bullish_4h": False,
+        # Live delivery guards use the fresh quote, not the stale 1H close.
+        "pre_send_min_extension_atr": 0.35,
+        "pre_send_max_extension_atr": 1.25,
+        "pre_send_min_drift_r": -0.50,
+        "pre_send_max_drift_r": 0.40,
+        "pre_send_max_entry_delay_minutes": 45.0,
+        "pre_send_max_hl_trigger_lag_bars": 1,
+        "pre_send_max_retest_trigger_lag_bars": 3,
+        "pre_send_max_trigger_lag_bars": 1,
         "weak_rejection_wick_body_ratio": 0.75,
         "weak_rejection_atr_tolerance": 0.5,
         # A failed breakout is a short-lived event, not a level that can remain
         # valid after the market has accepted price above resistance.
         "failed_breakout_max_age_bars": 3,
-        # No empirical 0.50% stop-distance filter is enabled in production.
-        # Keep only a physical fee-drag guard: at 5 bps taker per side,
-        # 10 bps round-trip fees reach 0.50R at a 0.20% stop distance.
-        # The 0.50% hypothesis belongs in offline research/shadow tags only.
-        "min_stop_distance_pct": 0.0,
-        "max_round_trip_fee_r": 0.50,
+        # Reject structurally micro-sized stops while retaining the historical
+        # SUI 0.6019% case. This is measured from executable price to invalidation.
+        "min_stop_distance_pct": 0.30,
+        "max_round_trip_fee_r": 0.33,
     },
     "scanner": {
         # Five-minute diagnostics are telemetry only; P1 multi-snapshot rules
         # continue to consume the independent 4H snapshot journal.
         "candidate_observation_retention_days": 30,
         "max_chart_candidates": 100,
+        "max_wait_bounce_chart_candidates": 5,
         "fetch_15m_context": False,
         "market_context_max_candidates": 20,
         "market_context_oi_limit": 500,

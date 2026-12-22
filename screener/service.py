@@ -20,9 +20,10 @@ from .coinalyze import (
 from .config import Settings
 from .metrics import EnrichedRow, analyze_universe
 from .models import Candle, ScenarioResult
-from .scenarios import evaluate_scenarios
+from .scenarios import evaluate_scenarios, _oi_growth_min
 from .storage import Store
 from .structure import (
+    atr,
     bearish_structure_break,
     breakout_and_retest,
     failed_breakout_rejection,
@@ -38,6 +39,7 @@ from .telegram import (
 )
 
 log = logging.getLogger(__name__)
+guard_log = logging.getLogger("screener.pre_send_guard")
 
 
 def _persist_binance_cooldown(store: Store, exc: BinanceScanAbortError, *, context: str) -> bool:
@@ -117,6 +119,9 @@ def _technical_for_symbol(
     retest_max_age_bars = int(structure_cfg.get("retest_max_age_bars", 3))
     atr_tolerance = float(structure_cfg.get("retest_atr_tolerance", 0.25))
     retest_max_extension_atr = float(structure_cfg.get("retest_max_extension_atr", 2.0))
+    retest_adverse_body_ratio = float(structure_cfg.get("retest_adverse_body_ratio", 0.50))
+    retest_adverse_close_position = float(structure_cfg.get("retest_adverse_close_position", 0.33))
+    long_pivot_policy = str(structure_cfg.get("long_retest_pivot_policy", "nearest_resistance_room"))
 
     result: dict[str, Any] = {}
     try:
@@ -147,9 +152,30 @@ def _technical_for_symbol(
         # and the on-demand Futures taker-flow feature. The latter is also
         # required for first-time candidates, not only previously active alerts.
         result["_candles_1h"] = candles1h
+        candle_meta_store = getattr(client, "last_candle_fetch_meta", None)
+        candle_meta = None
+        if isinstance(candle_meta_store, dict):
+            candle_meta = candle_meta_store.get((fetch_symbol, "1h"))
+        if isinstance(candle_meta, dict):
+            result["candles_1h_count"] = int(candle_meta.get("contiguous_count", len(candles1h)))
+            gap_truncated = bool(candle_meta.get("gap_truncated"))
+            if gap_truncated:
+                quality = "GAP_TRUNCATED" if len(candles1h) >= 60 else "INSUFFICIENT_AFTER_GAP"
+            else:
+                quality = "CONTIGUOUS" if len(candles1h) >= 60 else "SHORT_HISTORY"
+            result["candle_quality_1h"] = quality
+            result["candle_fetch_meta_1h"] = dict(candle_meta)
+            if len(candles1h) < 60:
+                log.warning(
+                    "Short contiguous 1H candle history for %s: count=%d quality=%s",
+                    fetch_symbol, len(candles1h), quality,
+                )
+        else:
+            result["candles_1h_count"] = len(candles1h)
+            result["candle_quality_1h"] = "UNKNOWN"
         result["higher_low"] = higher_low(
             candles1h, left, right, lookback,
-            max_age_bars=int(structure_cfg.get("higher_low_max_age_bars", 24)),
+            max_age_bars=int(structure_cfg.get("higher_low_max_age_bars", 3)),
             min_rise_atr=float(structure_cfg.get("higher_low_min_rise_atr", 0.25)),
             max_extension_atr=float(structure_cfg.get("higher_low_max_extension_atr", 2.0)),
         )
@@ -157,11 +183,16 @@ def _technical_for_symbol(
             candles1h, "LONG", left=left, right=right, lookback=lookback,
             retest_lookback=retest_lookback, retest_max_age_bars=retest_max_age_bars,
             atr_tolerance=atr_tolerance, max_extension_atr=retest_max_extension_atr,
+            adverse_body_ratio=retest_adverse_body_ratio,
+            adverse_close_position=retest_adverse_close_position,
+            long_pivot_policy=long_pivot_policy,
         )
         result["trend_retest_short"] = breakout_and_retest(
             candles1h, "SHORT", left=left, right=right, lookback=lookback,
             retest_lookback=retest_lookback, retest_max_age_bars=retest_max_age_bars,
             atr_tolerance=atr_tolerance, max_extension_atr=retest_max_extension_atr,
+            adverse_body_ratio=retest_adverse_body_ratio,
+            adverse_close_position=retest_adverse_close_position,
         )
         short_retest = result["trend_retest_short"]
         short_reference_level = (
@@ -220,6 +251,30 @@ def _technical_for_symbol(
         raise
     except Exception as exc:
         result["candle_error_1h"] = str(exc)
+        candle_meta_store = getattr(client, "last_candle_fetch_meta", None)
+        candle_meta = candle_meta_store.get((fetch_symbol, "1h")) if isinstance(candle_meta_store, dict) else None
+        if isinstance(candle_meta, dict):
+            contiguous_count = int(candle_meta.get("contiguous_count", 0))
+            gap_truncated = bool(candle_meta.get("gap_truncated"))
+            result["candles_1h_count"] = contiguous_count
+            if gap_truncated and contiguous_count < 60:
+                quality = "INSUFFICIENT_AFTER_GAP"
+            elif "stale" in str(exc).lower():
+                quality = "STALE"
+            else:
+                quality = "FETCH_ERROR"
+            result["candle_quality_1h"] = quality
+            result["candle_fetch_meta_1h"] = dict(candle_meta)
+            if contiguous_count < 60:
+                log.warning(
+                    "Short contiguous 1H candle history for %s: count=%d quality=%s",
+                    fetch_symbol, contiguous_count, quality,
+                )
+        else:
+            result.setdefault("candles_1h_count", 0)
+            result["candle_quality_1h"] = (
+                "STALE" if "stale" in str(exc).lower() else "FETCH_ERROR"
+            )
         result["higher_low"] = {"confirmed": False, "reason": f"1H candle data unavailable: {exc}"}
     if settings.binance_fetch_orderbook:
         try:
@@ -352,6 +407,35 @@ def _oi_change_1h(records: list[dict[str, Any]], field: str) -> float | None:
     return (latest_value / previous_value - 1.0) * 100.0
 
 
+def _oi_change_4h(records: list[dict[str, Any]], field: str) -> float | None:
+    """Compare latest OI with a valid observation near the 4h reference point."""
+    if len(records) < 2:
+        return None
+    try:
+        latest = records[-1]
+        latest_time = int(latest["timestamp"])
+        latest_value = float(latest[field])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    if latest_value <= 0 or not math.isfinite(latest_value):
+        return None
+    target = latest_time - 4 * 60 * 60_000
+    candidates: list[tuple[int, float]] = []
+    for item in records[:-1]:
+        try:
+            timestamp, value = int(item["timestamp"]), float(item[field])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if timestamp <= target and value > 0 and math.isfinite(value):
+            candidates.append((timestamp, value))
+    if not candidates:
+        return None
+    timestamp, previous_value = max(candidates, key=lambda pair: pair[0])
+    if target - timestamp > 15 * 60_000:
+        return None
+    return (latest_value / previous_value - 1.0) * 100.0
+
+
 def _market_context_for_symbol(
     futures_client: BinanceClient,
     spot_client: SpotMarketClient,
@@ -385,6 +469,10 @@ def _market_context_for_symbol(
         "oi_change_status": "UNKNOWN",
         "oi_change_base_1h_pct": None,
         "oi_change_usd_1h_pct": None,
+        "oi_change_base_4h_pct": None,
+        "oi_change_usd_4h_pct": None,
+        "oi_change_base_4h_status": "UNKNOWN",
+        "oi_change_usd_4h_status": "UNKNOWN",
         "oi_latest_base": None,
         "oi_latest_usd": None,
         "funding_status": "UNKNOWN",
@@ -406,6 +494,8 @@ def _market_context_for_symbol(
                 "oi_history_status": "AVAILABLE" if oi_is_fresh else "STALE",
                 "oi_change_base_1h_pct": _oi_change_1h(oi_rows, "sumOpenInterest") if oi_is_fresh else None,
                 "oi_change_usd_1h_pct": _oi_change_1h(oi_rows, "sumOpenInterestValue") if oi_is_fresh else None,
+                "oi_change_base_4h_pct": _oi_change_4h(oi_rows, "sumOpenInterest") if oi_is_fresh else None,
+                "oi_change_usd_4h_pct": _oi_change_4h(oi_rows, "sumOpenInterestValue") if oi_is_fresh else None,
                 # Preserve raw last values for diagnostics, but consumers must
                 # respect oi_history_status before treating them as current.
                 "oi_latest_base": oi_rows[-1].get("sumOpenInterest"),
@@ -419,14 +509,28 @@ def _market_context_for_symbol(
                 and context["oi_change_usd_1h_pct"] is not None else
                 "INSUFFICIENT_HISTORY"
             )
+            context["oi_change_base_4h_status"] = (
+                "STALE" if not oi_is_fresh else
+                "AVAILABLE" if context["oi_change_base_4h_pct"] is not None else
+                "INSUFFICIENT_HISTORY"
+            )
+            context["oi_change_usd_4h_status"] = (
+                "STALE" if not oi_is_fresh else
+                "AVAILABLE" if context["oi_change_usd_4h_pct"] is not None else
+                "INSUFFICIENT_HISTORY"
+            )
         else:
             context["oi_history_status"] = "NO_DATA"
             context["oi_change_status"] = "NO_DATA"
+            context["oi_change_base_4h_status"] = "NO_DATA"
+            context["oi_change_usd_4h_status"] = "NO_DATA"
     except BinanceScanAbortError:
         raise
     except BinanceDataError as exc:
         context["oi_history_status"] = "ERROR"
         context["oi_change_status"] = "ERROR"
+        context["oi_change_base_4h_status"] = "ERROR"
+        context["oi_change_usd_4h_status"] = "ERROR"
         context["oi_error"] = str(exc)[:300]
 
     try:
@@ -533,6 +637,49 @@ def _market_context_for_symbol(
         context["spot_flow_status"] = context["spot_status"]
         context["spot_error"] = message[:300]
     return context
+
+
+def _oi_gate_shadow(
+    context: dict[str, Any] | None, symbol: str, thresholds: dict[str, Any],
+    production_oi_change_4h_pct: float | None = None,
+) -> dict[str, Any]:
+    """Build diagnostic Base-OI alternatives without affecting production checks."""
+    oi_min = _oi_growth_min(symbol, thresholds)
+    context_available = (
+        isinstance(context, dict)
+        and context.get("oi_history_status") == "AVAILABLE"
+        and context.get("oi_change_base_4h_status") == "AVAILABLE"
+    )
+    base_value = context.get("oi_change_base_4h_pct") if isinstance(context, dict) else None
+    valid = (
+        context_available and isinstance(base_value, (int, float))
+        and not isinstance(base_value, bool) and math.isfinite(float(base_value))
+    )
+    production_valid = (
+        isinstance(production_oi_change_4h_pct, (int, float))
+        and not isinstance(production_oi_change_4h_pct, bool)
+        and math.isfinite(float(production_oi_change_4h_pct))
+    )
+    return {
+        "shadow_status": "AVAILABLE" if valid else "UNKNOWN",
+        "source": "BINANCE_SUM_OPEN_INTEREST",
+        "oi_min_pct": oi_min,
+        "production_source": "COINALYZE_USD_OI_4H",
+        "production_oi_change_4h_pct": float(production_oi_change_4h_pct) if production_valid else None,
+        "production_pass": bool(production_oi_change_4h_pct >= oi_min) if production_valid else None,
+        "oi_change_base_4h_pct": float(base_value) if valid else None,
+        "shadow_pass_at_threshold": bool(base_value >= oi_min) if valid else None,
+        "shadow_pass_0_5_pct": bool(base_value >= 0.5) if valid else None,
+        "shadow_pass_0_5_pct_threshold_pct": 0.5,  # Fixed >= 0.5%; stricter than the 0.3% major-asset production threshold.
+        "shadow_pass_positive": bool(base_value > 0.0) if valid else None,
+        # With zero extra requests, this journal only covers symbols whose 1H
+        # candles and market_context were already loaded; it is not the complete
+        # candidate_observations population of USD-OI 4H failures.
+        "coverage_note": (
+            "Only symbols with loaded 1H candles and market_context are represented; "
+            "not the full set of OI 4H failures from candidate_observations."
+        ),
+    }
 
 
 def _market_context_quality(context: dict[str, Any] | None) -> dict[str, Any]:
@@ -1541,9 +1688,9 @@ def _preliminary_candidate_symbols(
     # Active alerts remain chart candidates even when a coin disappears from
     # the current Coinalyze universe. Absence from that table is not cancellation.
     symbols.update(active_symbols)
-    # Only fetch charts when every non-chart P1 condition has passed and a
-    # specific 1H confirmation can still change the outcome. Preparation and
-    # wait-for-bounce states are context, not entry candidates.
+    # Priority 1: fetch charts only when every non-chart P1 condition has
+    # passed and a specific 1H confirmation can still change the outcome.
+    # SHORT D WAIT_BOUNCE is admitted separately below as capped Priority 2.
     chart_wait_statuses = {
         "WAITING_FOR_1H_BREAKOUT_RETEST",
         "WAITING_FOR_HIGHER_LOW",
@@ -1553,6 +1700,7 @@ def _preliminary_candidate_symbols(
         "WAITING_FOR_1H_FAILED_BREAKOUT",
     }
     candidate_priority: dict[str, tuple[float, float]] = {}
+    wait_bounce_priority: dict[str, tuple[float, float]] = {}
     for row in enriched:
         history = store.recent_symbol_history(row.symbol, limit=100, contract_type=contract_type)
         if contract_type and not store.symbol_history_is_current(row.symbol, contract_type=contract_type):
@@ -1581,6 +1729,16 @@ def _preliminary_candidate_symbols(
                 or result.technical.get("spot_sequence_ok") is True
             )
         ]
+        wait_bounce = [
+            result for result in draft
+            if not result.quality_flags
+            and result.status == "WAIT_BOUNCE"
+            and _scenario_code(result.scenario) == "SHORT D"
+        ]
+        if wait_bounce:
+            wait_bounce_priority[row.symbol] = (
+                float(row.market.volume24_usd or 0.0), float(row.market.oi_usd or 0.0),
+            )
         if qualifying:
             symbols.add(row.symbol)
             # All admitted states have already passed their non-chart checks.
@@ -1608,6 +1766,18 @@ def _preliminary_candidate_symbols(
         )[:room])
         symbols = active_present | selected
         log.warning("Chart candidates capped: %d -> %d (active setups prioritized)", len(active_present | remaining), len(symbols))
+    max_wait_bounce = max(0, int(settings.p1.get("scanner", {}).get("max_wait_bounce_chart_candidates", 5)))
+    remaining_slots = max(0, max_candidates - len(symbols))
+    wait_bounce_slots = min(remaining_slots, max_wait_bounce)
+    if wait_bounce_slots:
+        wait_symbols = [
+            symbol for symbol in sorted(
+                wait_bounce_priority,
+                key=lambda item: (wait_bounce_priority[item], item), reverse=True,
+            )
+            if symbol not in symbols
+        ][:wait_bounce_slots]
+        symbols.update(wait_symbols)
     return symbols
 
 
@@ -1820,6 +1990,71 @@ def _stop_distance_ok(
     return True, risk_pct, fee_r
 
 
+def _structure_atr14(result: ScenarioResult) -> float | None:
+    """Return the ATR belonging to the active scenario's 1H structure.
+
+    Structure detectors carry their own ATR in the trigger payload so it
+    remains available after the temporary candle series is removed.
+    """
+    technical = result.technical or {}
+    code = _scenario_code(result.scenario)
+    source_key = {
+        "LONG A": "trend_retest_long", "SHORT A": "trend_retest_short",
+        "SHORT B": "trend_retest_short", "SHORT C": "trend_retest_short",
+        "LONG B": "higher_low", "LONG D": "higher_low",
+        "SHORT D": "weak_bounce_rejection", "SHORT E": "failed_breakout_rejection",
+    }.get(code)
+    source = technical.get(source_key) if source_key else None
+    value = source.get("atr14") if isinstance(source, dict) else None
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)) and float(value) > 0:
+        return float(value)
+    candles = technical.get("_candles_1h")
+    if isinstance(candles, list) and candles:
+        value = atr(candles)
+        if isinstance(value, (int, float)) and math.isfinite(float(value)) and value > 0:
+            return float(value)
+    return None
+
+
+def _structure_level_for_entry(result: ScenarioResult) -> float | None:
+    technical = result.technical or {}
+    code = _scenario_code(result.scenario)
+    source_key = {
+        "LONG A": "trend_retest_long", "SHORT A": "trend_retest_short",
+        "SHORT B": "trend_retest_short", "SHORT C": "bearish_structure_break",
+        "LONG B": "higher_low", "LONG D": "higher_low",
+        "SHORT D": "weak_bounce_rejection", "SHORT E": "failed_breakout_rejection",
+    }.get(code)
+    source = technical.get(source_key) if source_key else None
+    if not isinstance(source, dict):
+        return None
+    value = source.get("level")
+    if value is None:
+        value = source.get("latest_low") if result.direction.upper() == "LONG" else (
+            source.get("resistance") or source.get("failed_level")
+        )
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)) and value > 0:
+        return float(value)
+    return None
+
+
+def _trigger_to_entry_lag_bars(result: ScenarioResult) -> int | None:
+    technical = result.technical or {}
+    last = technical.get("last_closed_1h") or {}
+    close_time = last.get("close_time_ms")
+    anchor = _confirmation_anchor(result)
+    if not isinstance(close_time, int) or isinstance(close_time, bool) or not isinstance(anchor, int):
+        return None
+    code = _scenario_code(result.scenario)
+    if code in {"LONG B", "LONG D"}:
+        delta = close_time - anchor
+    else:
+        delta = close_time - (anchor + 3_600_000 - 1)
+    if delta < -5_000:
+        return None
+    return max(0, int(delta // 3_600_000))
+
+
 def _pre_send_price_guard(
     result: ScenarioResult,
     row: EnrichedRow,
@@ -1828,125 +2063,169 @@ def _pre_send_price_guard(
     binance_client: BinanceClient | None,
     fetched_at: datetime | None,
 ) -> bool:
-    """Refresh the directional entry quote immediately before delivery and fail closed."""
+    """Refresh the executable quote and fail closed on stale/late/extended entries."""
     technical = result.technical or {}
+    result.technical = dict(technical)
+
+    def reject(reason: str, **metrics: Any) -> bool:
+        record = {
+            "rejected_at": datetime.now(timezone.utc).isoformat(),
+            "symbol": result.symbol,
+            "scenario": result.scenario,
+            "scenario_code": _scenario_code(result.scenario),
+            "direction": result.direction.upper(),
+            "reason": reason,
+            "price_source": price_source,
+            "market_price": float(current_price) if isinstance(current_price, (int, float)) and not isinstance(current_price, bool) and math.isfinite(float(current_price)) else None,
+            "market_price_at_ms": price_observed_at_ms,
+            **metrics,
+        }
+        result.technical.pop("pre_send_guard_metrics", None)
+        result.technical["pre_send_guard_rejection"] = record
+        guard_log.warning("PRE_SEND_GUARD_REJECTED %s", json.dumps(record, ensure_ascii=False, sort_keys=True))
+        return False
+
     current_price = technical.get("pre_send_market_price", row.market.price)
     price_source = str(technical.get("pre_send_market_price_source") or "COINALYZE_SCRAPE_SNAPSHOT")
     cached_time = technical.get("pre_send_market_price_at_ms")
-    price_observed_at_ms = int(cached_time) if isinstance(cached_time, int) else (
+    price_observed_at_ms = int(cached_time) if isinstance(cached_time, int) and not isinstance(cached_time, bool) else (
         int(fetched_at.timestamp() * 1000) if fetched_at is not None else None
     )
     snapshot_already_opened = isinstance(technical.get("signal_opened_at_ms"), int)
-    if snapshot_already_opened and binance_client is not None:
-        # Revalidate against a fresh quote for each recipient, but never replace
-        # the immutable entry snapshot created for the first successful send.
+    quote: dict[str, Any] | None = None
+
+    if binance_client is not None:
         pair = str(technical.get("binance_symbol") or "").upper()
         if not pair:
-            return False
+            return reject("BINANCE_SYMBOL_MISSING")
         try:
             quote = binance_client.fetch_book_ticker(pair)
             execution_type = str(getattr(settings, "shadow_entry_execution_type", "TAKER")).upper()
-            use_ask = ((result.direction.upper() == "LONG" and execution_type == "TAKER")
-                       or (result.direction.upper() == "SHORT" and execution_type == "MAKER"))
+            if execution_type not in {"MAKER", "TAKER"}:
+                return reject("UNSUPPORTED_ENTRY_EXECUTION_TYPE", execution_type=execution_type)
+            use_ask = (
+                (result.direction.upper() == "LONG" and execution_type == "TAKER")
+                or (result.direction.upper() == "SHORT" and execution_type == "MAKER")
+            )
             current_price = quote.get("best_ask") if use_ask else quote.get("best_bid")
             price_source = "BINANCE_BEST_ASK" if use_ask else "BINANCE_BEST_BID"
             observed_at = datetime.fromisoformat(str(quote.get("fetched_at_utc")).replace("Z", "+00:00"))
             if observed_at.tzinfo is None:
-                return False
+                return reject("BINANCE_QUOTE_TIMESTAMP_INVALID")
             price_observed_at_ms = int(observed_at.timestamp() * 1000)
             now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
             if price_observed_at_ms > now_ms + 5_000 or now_ms - price_observed_at_ms > 30_000:
-                return False
+                return reject("STALE_BINANCE_QUOTE")
         except BinanceScanAbortError:
             raise
         except Exception as exc:
-            log.warning("Suppressing %s %s: fresh recipient quote unavailable: %s", result.symbol, result.scenario, exc)
-            return False
-    elif snapshot_already_opened:
-        # Without a quote client retain the already accepted immutable snapshot.
-        pass
-    elif binance_client is not None:
-        pair = str((result.technical or {}).get("binance_symbol") or "").upper()
-        if not pair:
-            log.info("Suppressing %s %s: Binance symbol missing for fresh pre-send quote", result.symbol, result.scenario)
-            return False
-        try:
-            quote = binance_client.fetch_book_ticker(pair)
-        except BinanceScanAbortError:
-            raise
-        except Exception as exc:
-            log.warning("Suppressing %s %s: fresh Binance book ticker unavailable: %s", result.symbol, result.scenario, exc)
-            return False
-        execution_type = str(getattr(settings, "shadow_entry_execution_type", "TAKER")).upper()
-        if execution_type not in {"MAKER", "TAKER"}:
-            log.info("Suppressing %s %s: unsupported entry execution type %s", result.symbol, result.scenario, execution_type)
-            return False
-        use_ask = (
-            (result.direction.upper() == "LONG" and execution_type == "TAKER")
-            or (result.direction.upper() == "SHORT" and execution_type == "MAKER")
-        )
-        current_price = quote.get("best_ask") if use_ask else quote.get("best_bid")
-        price_source = "BINANCE_BEST_ASK" if use_ask else "BINANCE_BEST_BID"
-        try:
-            observed_at = datetime.fromisoformat(str(quote.get("fetched_at_utc")).replace("Z", "+00:00"))
-            if observed_at.tzinfo is None:
-                raise ValueError("quote timestamp must include a timezone")
-            price_observed_at_ms = int(observed_at.timestamp() * 1000)
-            now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-            if price_observed_at_ms > now_ms + 5_000 or now_ms - price_observed_at_ms > 30_000:
-                raise ValueError("quote timestamp is outside the 30-second freshness window")
-        except (TypeError, ValueError, OverflowError):
-            log.warning("Suppressing %s %s: Binance quote timestamp invalid or stale", result.symbol, result.scenario)
-            return False
+            log.warning("Suppressing %s %s: fresh Binance quote unavailable: %s", result.symbol, result.scenario, exc)
+            return reject("FRESH_BINANCE_QUOTE_UNAVAILABLE", error_type=type(exc).__name__)
+
     if (
-        not isinstance(current_price, (int, float))
-        or isinstance(current_price, bool)
-        or not math.isfinite(float(current_price))
-        or float(current_price) <= 0
+        not isinstance(current_price, (int, float)) or isinstance(current_price, bool)
+        or not math.isfinite(float(current_price)) or float(current_price) <= 0
     ):
-        log.info("Suppressing %s %s: no valid current market-price snapshot for pre-send guard", result.symbol, result.scenario)
-        return False
-    invalidation = scenario_invalidation(result.direction, result.scenario, result.technical or {}).get("level")
-    if not isinstance(invalidation, (int, float)) or not math.isfinite(float(invalidation)) or float(invalidation) <= 0:
-        log.info("Suppressing %s %s: invalidation level unavailable for pre-send price guard", result.symbol, result.scenario)
-        return False
-    crossed = (
-        float(current_price) <= float(invalidation)
-        if result.direction.upper() == "LONG"
-        else float(current_price) >= float(invalidation)
-    )
+        return reject("CURRENT_MARKET_PRICE_INVALID")
+    current_price = float(current_price)
+    invalidation = scenario_invalidation(result.direction, result.scenario, result.technical).get("level")
+    if not isinstance(invalidation, (int, float)) or isinstance(invalidation, bool) or not math.isfinite(float(invalidation)) or float(invalidation) <= 0:
+        return reject("INVALIDATION_LEVEL_UNAVAILABLE")
+    invalidation = float(invalidation)
+    crossed = current_price <= invalidation if result.direction.upper() == "LONG" else current_price >= invalidation
     if crossed:
-        log.info(
-            "Suppressing %s %s: current %s price %.10g has crossed invalidation %.10g",
-            result.symbol, result.scenario, price_source, float(current_price), float(invalidation),
+        return reject("INVALIDATION_ALREADY_CROSSED", invalidation_level=invalidation)
+
+    # The structural extension must use the exact scenario level and its own
+    # ATR. SHORT E has no atr14 in its trigger payload, so helper fallback uses
+    # the already-fetched closed 1H candles; missing data is never treated as 0.
+    structure_level = _structure_level_for_entry(result)
+    structure_atr = _structure_atr14(result)
+    if structure_level is None or structure_atr is None:
+        return reject("STRUCTURE_ATR_OR_LEVEL_UNAVAILABLE", structure_level=structure_level, structure_atr14=structure_atr)
+    direction_sign = 1.0 if result.direction.upper() == "LONG" else -1.0
+    live_extension_atr = direction_sign * (current_price - structure_level) / structure_atr
+    structure_cfg = (getattr(settings, "p1", None) or {}).get("structure", {})
+    min_extension = float(structure_cfg.get("pre_send_min_extension_atr", 0.35))
+    max_extension = float(structure_cfg.get("pre_send_max_extension_atr", 1.25))
+    if (
+        not math.isfinite(live_extension_atr)
+        or live_extension_atr < min_extension - 1e-9
+        or live_extension_atr > max_extension + 1e-9
+    ):
+        return reject(
+            "LIVE_EXTENSION_ATR_OUT_OF_RANGE", live_extension_atr=live_extension_atr,
+            min_extension_atr=min_extension, max_extension_atr=max_extension,
+            structure_level=structure_level, atr14=structure_atr,
         )
-        return False
-    stop_ok, risk_pct, fee_r = _stop_distance_ok(result, settings, entry_price=float(current_price))
+
+    last = result.technical.get("last_closed_1h") or {}
+    last_close = last.get("close")
+    close_time_ms = last.get("close_time_ms")
+    if not isinstance(last_close, (int, float)) or isinstance(last_close, bool) or not math.isfinite(float(last_close)) or float(last_close) <= 0:
+        return reject("LAST_CLOSED_1H_CLOSE_UNAVAILABLE")
+    if not isinstance(close_time_ms, int) or isinstance(close_time_ms, bool):
+        return reject("LAST_CLOSED_1H_TIMESTAMP_UNAVAILABLE")
+    risk_distance = abs(current_price - invalidation)
+    if risk_distance <= 0:
+        return reject("INVALIDATION_RISK_DISTANCE_ZERO")
+    drift_r = direction_sign * (current_price - float(last_close)) / risk_distance
+    min_drift = float(structure_cfg.get("pre_send_min_drift_r", -0.50))
+    max_drift = float(structure_cfg.get("pre_send_max_drift_r", 0.40))
+    if not math.isfinite(drift_r) or drift_r < min_drift - 1e-9 or drift_r > max_drift + 1e-9:
+        reason = "DRIFT_TOO_NEGATIVE" if drift_r < min_drift else "DRIFT_TOO_POSITIVE"
+        return reject(reason, drift_r=drift_r, min_drift_r=min_drift, max_drift_r=max_drift)
+
+    if price_observed_at_ms is None:
+        return reject("ENTRY_DELAY_TIMESTAMP_UNAVAILABLE")
+    entry_delay_minutes = (price_observed_at_ms - close_time_ms) / 60_000.0
+    max_delay = float(structure_cfg.get("pre_send_max_entry_delay_minutes", 45.0))
+    if entry_delay_minutes < -0.5 or entry_delay_minutes > max_delay:
+        return reject("ENTRY_DELAY_OUT_OF_RANGE", entry_delay_minutes=entry_delay_minutes, max_entry_delay_minutes=max_delay)
+
+    trigger_lag = _trigger_to_entry_lag_bars(result)
+    scenario_code = _scenario_code(result.scenario)
+    fallback_lag = int(structure_cfg.get("pre_send_max_trigger_lag_bars", 1))
+    if scenario_code in {"LONG B", "LONG D"}:
+        max_lag = int(structure_cfg.get("pre_send_max_hl_trigger_lag_bars", fallback_lag))
+    elif scenario_code in {"LONG A", "SHORT A", "SHORT B", "SHORT C"}:
+        max_lag = int(structure_cfg.get("pre_send_max_retest_trigger_lag_bars", fallback_lag))
+    else:
+        max_lag = fallback_lag
+    if trigger_lag is None or trigger_lag > max_lag:
+        return reject("TRIGGER_LAG_OUT_OF_RANGE", trigger_to_entry_lag_bars=trigger_lag, max_trigger_lag_bars=max_lag)
+
+    stop_ok, risk_pct, fee_r = _stop_distance_ok(result, settings, entry_price=current_price)
     if not stop_ok:
-        log.info(
-            "Suppressing %s %s: current-price stop distance %.4f%% / assumed fee drag %sR violates guardrail",
-            result.symbol, result.scenario,
-            risk_pct if risk_pct is not None else 0.0,
-            f"{fee_r:.2f}" if fee_r is not None else "n/a",
+        return reject(
+            "STOP_DISTANCE_OR_FEE_DRAG_VIOLATION",
+            invalidation_distance_pct=risk_pct,
+            round_trip_fee_r=fee_r,
+            min_stop_distance_pct=float(structure_cfg.get("min_stop_distance_pct", 0.0)),
         )
-        return False
-    result.technical = dict(result.technical or {})
-    # Delivery quote is recipient-local presentation/guard data. The immutable
-    # pre_send_market_price below remains the first-recipient entry snapshot.
-    result.technical["pre_send_delivery_market_price"] = float(current_price)
+
+    # Preserve the immutable first-recipient entry snapshot; later recipients
+    # are checked against a fresh quote but cannot rewrite original telemetry.
+    result.technical["pre_send_delivery_market_price"] = current_price
     result.technical["pre_send_delivery_market_price_at_ms"] = price_observed_at_ms
     if not snapshot_already_opened:
-        result.technical["pre_send_market_price"] = float(current_price)
+        result.technical["pre_send_market_price"] = current_price
         result.technical["pre_send_market_price_source"] = price_source
         result.technical["pre_send_market_price_at_ms"] = price_observed_at_ms
-    # Book ticker spread is available independently of optional depth/orderbook.
-    if not snapshot_already_opened and binance_client is not None and price_source.startswith("BINANCE_"):
-        bid = quote.get("best_bid") if "quote" in locals() else None
-        ask = quote.get("best_ask") if "quote" in locals() else None
+    if not snapshot_already_opened and quote is not None:
+        bid, ask = quote.get("best_bid"), quote.get("best_ask")
         if isinstance(bid, (int, float)) and isinstance(ask, (int, float)) and bid > 0 and ask >= bid:
             result.technical["pre_send_spread_bps"] = (ask - bid) / ((ask + bid) / 2.0) * 10_000.0
+    result.technical.pop("pre_send_guard_rejection", None)
+    result.technical["pre_send_guard_metrics"] = {
+        "live_extension_atr": live_extension_atr,
+        "drift_r": drift_r,
+        "entry_delay_minutes": entry_delay_minutes,
+        "trigger_to_entry_lag_bars": trigger_lag,
+        "invalidation_distance_pct": risk_pct,
+        "round_trip_fee_r": fee_r,
+    }
     return True
-
 
 def _has_required_confirmation(result: ScenarioResult, row: EnrichedRow) -> bool:
     """Fail closed: P1 checks, a specific chart trigger and an invalidation level are mandatory."""
@@ -2101,8 +2380,8 @@ def _signal_open_telemetry(
         telemetry["invalidation_distance_pct"] = risk_pct
         if risk_pct > 0:
             telemetry["round_trip_fee_r_assumed"] = (rt_fee_bps / 10_000.0) / (risk_pct / 100.0)
-    # Descriptive telemetry only: these fields are frozen at notification time
-    # and never participate in scenario eligibility or delivery decisions.
+    # The following values freeze the same structure/execution measurements
+    # already enforced by the pre-send guard; they are retained for outcome audit.
     code = _scenario_code(result.scenario)
     structure_keys = {
         "LONG A": ("trend_retest_long", "retest_open_time_ms", "pivot_open_time_ms"),
@@ -2116,12 +2395,8 @@ def _signal_open_telemetry(
     }
     structure_key = structure_keys.get(code)
     structure = (technical.get(structure_key[0]) or {}) if structure_key else {}
-    structure_atr = structure.get("atr14")
-    structure_level = structure.get("level")
-    if structure_level is None:
-        structure_level = structure.get("latest_low") if str(result.direction).upper() == "LONG" else (
-            structure.get("resistance") or structure.get("failed_level")
-        )
+    structure_atr = _structure_atr14(result)
+    structure_level = _structure_level_for_entry(result)
     pre_send_structure_price = technical.get("pre_send_market_price")
     if (
         isinstance(structure_atr, (int, float)) and not isinstance(structure_atr, bool)
@@ -2224,15 +2499,18 @@ def _signal_open_telemetry(
     anchor = _confirmation_anchor(result)
     if anchor is not None:
         telemetry["trigger_anchor_ms"] = anchor
-        if isinstance(close_time, int):
-            code = _scenario_code(result.scenario)
-            if code in {"LONG B", "LONG D"}:
-                telemetry["trigger_to_entry_lag_bars"] = round((close_time - anchor) / 3_600_000.0)
-            else:
-                telemetry["trigger_to_entry_lag_bars"] = round((close_time - (anchor + 3_600_000 - 1)) / 3_600_000.0)
-    if fetched_at is not None and isinstance(close_time, int):
+        lag_bars = _trigger_to_entry_lag_bars(result)
+        if lag_bars is not None:
+            telemetry["trigger_to_entry_lag_bars"] = lag_bars
+    quote_time_ms = technical.get("pre_send_market_price_at_ms")
+    if isinstance(quote_time_ms, int) and not isinstance(quote_time_ms, bool) and isinstance(close_time, int):
+        telemetry["entry_delay_minutes"] = (quote_time_ms - close_time) / 60_000.0
+    elif fetched_at is not None and isinstance(close_time, int):
         ref = fetched_at if fetched_at.tzinfo else fetched_at.replace(tzinfo=timezone.utc)
         telemetry["entry_delay_minutes"] = (ref.astimezone(timezone.utc).timestamp() * 1000.0 - close_time) / 60_000.0
+    guard_metrics = technical.get("pre_send_guard_metrics")
+    if isinstance(guard_metrics, dict):
+        telemetry["pre_send_guard_metrics_at_sent"] = dict(guard_metrics)
     spread = technical.get("pre_send_spread_bps")
     if isinstance(spread, (int, float)) and math.isfinite(float(spread)):
         telemetry["pre_send_spread_bps"] = float(spread)
@@ -2547,6 +2825,23 @@ def _collect_notifications(
             new_result, new_row, settings,
             binance_client=binance_client, fetched_at=fetched_at,
         ):
+            if not dry_run:
+                rejection = (new_result.technical or {}).get("pre_send_guard_rejection") or {}
+                last_closed = (new_result.technical or {}).get("last_closed_1h") or {}
+                try:
+                    store.record_pre_send_rejection({
+                        **dict(rejection),
+                        "contract_type": str(contract_type).upper(),
+                        "event_key": new_event_key,
+                        "recipient_key": recipient_key,
+                        "is_reversal": True,
+                        "last_closed_1h_open_time_ms": last_closed.get("open_time_ms"),
+                    })
+                except Exception as exc:
+                    log.warning(
+                        "Could not persist pre-send reversal rejection for %s: %s",
+                        new_result.symbol, exc,
+                    )
             outcomes.append({
                 "type": "reversal", "symbol": symbol, "sent": False,
                 "suppressed": True, "reason": "PRE_SEND_PRICE_GUARD",
@@ -2843,6 +3138,20 @@ def _collect_notifications(
                 result, row, settings,
                 binance_client=binance_client, fetched_at=fetched_at,
             ):
+                if not dry_run:
+                    rejection = (result.technical or {}).get("pre_send_guard_rejection") or {}
+                    last_closed = (result.technical or {}).get("last_closed_1h") or {}
+                    try:
+                        store.record_pre_send_rejection({
+                            **dict(rejection),
+                            "contract_type": str(contract_type).upper(),
+                            "event_key": event_key,
+                            "recipient_key": recipient_key,
+                            "is_reversal": False,
+                            "last_closed_1h_open_time_ms": last_closed.get("open_time_ms"),
+                        })
+                    except Exception as exc:
+                        log.warning("Could not persist pre-send rejection for %s: %s", result.symbol, exc)
                 outcomes.append({
                     "type": "confirmed_signal", "sent": False, "symbol": result.symbol,
                     "scenario": result.scenario, "suppressed": True,
@@ -2948,7 +3257,11 @@ def _archive_universe_candles_1h(
                         log.exception("Could not persist Binance cooldown during universe candle archive")
                 log.warning("Universe 1H candle archive stopped after Binance guard: %s", exc)
                 break
-            except Exception:
+            except Exception as exc:
+                log.warning(
+                    "Universe 1H candle archive failed: coinalyze_symbol=%s binance_symbol=%s error_type=%s error=%s",
+                    coinalyze_sym, pair or None, type(exc).__name__, str(exc)[:300],
+                )
                 continue
         if not pair or latest_candle is None or pair in seen_pairs:
             continue
@@ -3358,7 +3671,11 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
         rows_by_symbol = {item.market.symbol: item for item in enriched}
         evaluation_results = [
             item for item in results
-            if item.near_candidate or item.status in {"CONFIRMED_SIGNAL", "CONFIRMED_SIGNAL_WITH_WARNING"}
+            if (
+                item.near_candidate
+                or item.status in {"CONFIRMED_SIGNAL", "CONFIRMED_SIGNAL_WITH_WARNING"}
+                or (item.status == "WAIT_BOUNCE" and _scenario_code(item.scenario) == "SHORT D")
+            )
         ]
         evaluation_symbols: list[str] = []
         evaluation_symbol_priority: dict[str, tuple[float, float]] = {}
@@ -3388,9 +3705,19 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
                     (float(row.market.volume24_usd or 0.0), float(row.market.oi_usd or 0.0)),
                 )
             max_context = max(0, int(settings.p1.get("scanner", {}).get("market_context_max_candidates", 20)))
+            evaluation_results_by_symbol: dict[str, list[ScenarioResult]] = {}
+            for evaluation_item in evaluation_results:
+                evaluation_results_by_symbol.setdefault(evaluation_item.symbol.upper(), []).append(evaluation_item)
+            wait_bounce_only = {
+                symbol for symbol, symbol_results in evaluation_results_by_symbol.items()
+                if symbol_results and all(
+                    item.status == "WAIT_BOUNCE" and _scenario_code(item.scenario) == "SHORT D"
+                    for item in symbol_results
+                )
+            }
             evaluation_symbols = sorted(
                 evaluation_symbol_priority,
-                key=lambda symbol: evaluation_symbol_priority[symbol],
+                key=lambda symbol: (symbol not in wait_bounce_only, evaluation_symbol_priority[symbol], symbol),
                 reverse=True,
             )[:max_context]
 
@@ -3463,6 +3790,13 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
                     continue
                 market_record = row.market.to_dict()
                 market_record.pop("raw", None)
+                scenario_code = _scenario_code(item.scenario)
+                oi_gate_shadow = None
+                if scenario_code in {"SHORT A", "LONG A"}:
+                    oi_gate_shadow = _oi_gate_shadow(
+                        market_context_by_symbol.get(symbol), symbol,
+                        settings.p1.get("thresholds", {}), row.market.oi_chg4h_pct,
+                    )
                 store.record_signal_evaluation({
                     "contract_type": scrape.contract_type,
                     "symbol": symbol,
@@ -3485,6 +3819,7 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
                     "features": market_record,
                     "technical": item.technical,
                     "market_context": market_context_by_symbol.get(symbol),
+                    "oi_gate_shadow": oi_gate_shadow,
                     "data_quality": {
                         # Scenario rule UNKNOWNs are deliberately not conflated
                         # with missing optional market-context measurements.

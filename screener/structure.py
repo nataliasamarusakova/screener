@@ -171,6 +171,9 @@ def breakout_and_retest(
     retest_max_age_bars: int = 3,
     atr_tolerance: float = 0.25,
     max_extension_atr: float = 2.0,
+    adverse_body_ratio: float = 0.50,
+    adverse_close_position: float = 0.33,
+    long_pivot_policy: str = "nearest_resistance_room",
 ) -> dict[str, Any]:
     """Confirm a recent breakout, then a retest that has not been invalidated.
 
@@ -200,6 +203,10 @@ def breakout_and_retest(
         return {"confirmed": False, "reason": "Invalid retest_max_age_bars setting; expected a non-negative integer"}
     if not math.isfinite(float(max_extension_atr)) or max_extension_atr <= 0:
         return {"confirmed": False, "reason": "Invalid maximum retest extension ATR setting"}
+    if long_pivot_policy not in {"pre_breakout_only", "nearest_resistance_room", "disabled"}:
+        return {"confirmed": False, "reason": "Invalid LONG pivot policy"}
+    if not 0 < float(adverse_body_ratio) <= 1 or not 0 < float(adverse_close_position) < 0.5:
+        return {"confirmed": False, "reason": "Invalid adverse retest candle thresholds"}
     tolerance = volatility * max(0.0, float(atr_tolerance))
     last_index = len(candles) - 1
     safe_retest_lookback = max(1, int(retest_lookback))
@@ -225,8 +232,6 @@ def breakout_and_retest(
         return touched and candle.close < level and reaction
 
     for pivot_idx, level in reversed(pivots):
-        if side == "LONG" and _has_unbroken_higher_pivot(candles, highs, pivot_idx, level):
-            continue
         # Note: SHORT breakdown-retests intentionally allow a newer unbroken
         # lower swing low created by the breakdown impulse prior to the retest
         # of the broken support level.
@@ -284,6 +289,22 @@ def breakout_and_retest(
 
         if state == "VALID_RETEST" and retest_idx is not None and retest_idx >= earliest_retest:
             assert breakout_idx is not None
+            if side == "LONG" and long_pivot_policy != "disabled":
+                pre_breakout_caps = [
+                    (idx, price) for idx, price in highs
+                    if idx > pivot_idx and idx < breakout_idx and idx + right <= breakout_idx
+                    and price > level
+                    and not any(c.close > price for c in candles[idx + 1:])
+                ]
+                if pre_breakout_caps:
+                    if long_pivot_policy == "pre_breakout_only":
+                        continue
+                    nearest_resistance = min(price for _, price in pre_breakout_caps)
+                    if (
+                        (nearest_resistance - level) / volatility < 0.5
+                        or (nearest_resistance - candles[-1].close) / volatility < 0.5
+                    ):
+                        continue
             extension_atr = (
                 (candles[-1].close - level) / volatility
                 if side == "LONG" else (level - candles[-1].close) / volatility
@@ -306,6 +327,28 @@ def breakout_and_retest(
                 "extension_atr": extension_atr,
                 "max_extension_atr": max_extension_atr,
             }
+            if retest_age > 0:
+                latest = candles[-1]
+                latest_range = latest.high - latest.low
+                latest_body_ratio = abs(latest.close - latest.open) / latest_range if latest_range > 0 else 0.0
+                latest_close_position = _close_position(latest)
+                adverse_reversal = False
+                if latest_close_position is not None and side == "LONG":
+                    adverse_reversal = (
+                        latest.close < latest.open
+                        and latest_body_ratio >= adverse_body_ratio
+                        and latest_close_position <= adverse_close_position
+                    )
+                elif latest_close_position is not None and side == "SHORT":
+                    adverse_reversal = (
+                        latest.close > latest.open
+                        and latest_body_ratio >= adverse_body_ratio
+                        and latest_close_position >= 1.0 - adverse_close_position
+                    )
+                if adverse_reversal:
+                    continue
+                result_details["latest_candle_body_ratio"] = latest_body_ratio
+                result_details["latest_candle_close_position"] = latest_close_position
             if retest_age > retest_max_age_bars:
                 # Continue looking at older pivots: one of them may have a more
                 # recent valid retest. Keep the best stale candidate for diagnostics.
@@ -354,9 +397,10 @@ def bearish_structure_break(
     exact pivot rather than independently selecting the newest swing low. This
     keeps breakout, retest, invalidation and structure confirmation aligned.
     """
+    volatility = atr(candles)
     _, lows = confirmed_pivots(candles, left, right, lookback)
     if not lows:
-        return {"confirmed": False, "reason": "No confirmed 1H swing low"}
+        return {"confirmed": False, "reason": "No confirmed 1H swing low", "atr14": volatility}
 
     if reference_pivot_open_time_ms is not None:
         matching_by_time = [
@@ -365,6 +409,7 @@ def bearish_structure_break(
         ]
         if not matching_by_time:
             return {
+                "atr14": volatility,
                 "confirmed": False,
                 "reason": "Short-retest reference pivot is not a confirmed swing low",
                 "level": reference_level,
@@ -375,6 +420,7 @@ def bearish_structure_break(
             float(reference_level), level, rel_tol=1e-9, abs_tol=1e-12
         ):
             return {
+                "atr14": volatility,
                 "confirmed": False,
                 "reason": "Short-retest pivot time and level do not match",
                 "level": level,
@@ -386,12 +432,13 @@ def bearish_structure_break(
         try:
             level = float(reference_level)
         except (TypeError, ValueError):
-            return {"confirmed": False, "reason": "Invalid short-retest reference level"}
+            return {"confirmed": False, "reason": "Invalid short-retest reference level", "atr14": volatility}
         if not math.isfinite(level):
-            return {"confirmed": False, "reason": "Invalid short-retest reference level"}
+            return {"confirmed": False, "reason": "Invalid short-retest reference level", "atr14": volatility}
         matching = [(idx, price) for idx, price in lows if math.isclose(price, level, rel_tol=1e-9, abs_tol=1e-12)]
         if not matching:
             return {
+                "atr14": volatility,
                 "confirmed": False,
                 "reason": "Short-retest reference level is not a confirmed swing low",
                 "level": level,
@@ -400,6 +447,7 @@ def bearish_structure_break(
 
     if len(candles) <= pivot_idx + 1:
         return {
+            "atr14": volatility,
             "confirmed": False,
             "reason": "No closed candle after the reference swing low",
             "level": level,
@@ -418,6 +466,7 @@ def bearish_structure_break(
     latest_holds_break = candles[-1].close < level
     confirmed = selected_break_idx is not None and latest_holds_break
     return {
+        "atr14": volatility,
         "confirmed": confirmed,
         "reason": (
             "A closed 1H candle broke the selected swing low and the latest close remains below it"
@@ -440,12 +489,14 @@ def weak_bounce_rejection(
     wick_body_ratio: float = 0.75,
     atr_tolerance: float = 0.5,
 ) -> dict[str, Any]:
+    volatility = atr(candles)
     if len(candles) < 24:
-        return {"confirmed": False, "reason": "Need 24 closed 1H candles to rule out a fresh 24H low"}
+        return {"confirmed": False, "reason": "Need 24 closed 1H candles to rule out a fresh 24H low", "atr14": volatility}
     latest_low_24h = min(candle.low for candle in candles[-24:])
     prior_low_24h = min(candle.low for candle in candles[-24:-1])
     if candles[-1].low < prior_low_24h:
         return {
+            "atr14": volatility,
             "confirmed": False,
             "reason": "Latest closed 1H candle is making a new 24H low; do not short the low",
             "latest_low_24h": latest_low_24h,
@@ -453,19 +504,19 @@ def weak_bounce_rejection(
         }
     highs, _ = confirmed_pivots(candles, left, right, lookback)
     if len(highs) < 2:
-        return {"confirmed": False, "reason": "Need two confirmed swing highs to identify a lower high", "candidate_resistance": highs[-1][1] if highs else None}
+        return {"confirmed": False, "reason": "Need two confirmed swing highs to identify a lower high", "candidate_resistance": highs[-1][1] if highs else None, "atr14": volatility}
     previous, latest = highs[-2], highs[-1]
     if latest[1] >= previous[1]:
-        return {"confirmed": False, "reason": "Bounce high is not lower than the previous swing high", "candidate_resistance": latest[1]}
-    volatility = atr(candles)
+        return {"confirmed": False, "reason": "Bounce high is not lower than the previous swing high", "candidate_resistance": latest[1], "atr14": volatility}
     if volatility is None:
-        return {"confirmed": False, "reason": "Insufficient candles to calculate ATR", "candidate_resistance": latest[1]}
+        return {"confirmed": False, "reason": "Insufficient candles to calculate ATR", "candidate_resistance": latest[1], "atr14": volatility}
     tolerance = volatility * atr_tolerance
     pivot_idx, resistance = latest
     # A swing high stops being valid resistance after any later candle closes
     # above it. A fresh wick rejection cannot resurrect an already-broken level.
     if any(candle.close > resistance for candle in candles[pivot_idx + 1:-1]):
         return {
+            "atr14": volatility,
             "confirmed": False,
             "reason": "Selected lower-high resistance was invalidated by an intervening close above it",
             "candidate_resistance": resistance,
@@ -489,15 +540,15 @@ def weak_bounce_rejection(
     )
     if wick_ok and near_resistance and bearish_close:
         return {
+            "atr14": volatility,
             "confirmed": True,
             "reason": "Latest closed 1H candle rejected the lower-high resistance",
             "resistance": resistance,
             "previous_swing_high": previous[1],
             "latest_swing_high": latest[1],
             "rejection_open_time_ms": candle.open_time_ms,
-            "atr14": volatility,
         }
-    return {"confirmed": False, "reason": "Latest closed 1H candle did not reject the lower-high resistance"}
+    return {"confirmed": False, "reason": "Latest closed 1H candle did not reject the lower-high resistance", "atr14": volatility}
 
 
 def rising_1h(candles: list[Candle]) -> bool | None:
@@ -517,9 +568,10 @@ def failed_breakout_rejection(
     wick above it, then require the latest candle to reject that same level.
     Intermediate closes must remain above the level until the rejection.
     """
+    volatility = atr(candles)
     highs, _ = confirmed_pivots(candles, left, right, lookback)
     if not highs or len(candles) < 2:
-        return {"confirmed": False, "reason": "No confirmed 1H swing high or insufficient candles"}
+        return {"confirmed": False, "reason": "No confirmed 1H swing high or insufficient candles", "atr14": volatility}
     last = candles[-1]
     max_age_bars = max(1, int(max_age_bars))
     first_recent_index = max(1, len(candles) - 1 - max_age_bars)
@@ -554,6 +606,7 @@ def failed_breakout_rejection(
             and rejection_shape
         ):
             return {
+                "atr14": volatility,
                 "confirmed": True,
                 "reason": "Fresh 1H break above a prior swing high was rejected back below it",
                 "failed_level": level,
@@ -561,7 +614,7 @@ def failed_breakout_rejection(
                 "breakout_open_time_ms": candles[breakout_idx].open_time_ms,
                 "failure_open_time_ms": last.open_time_ms,
             }
-    return {"confirmed": False, "reason": "No fresh swing-high break followed by a latest-candle rejection"}
+    return {"confirmed": False, "reason": "No fresh swing-high break followed by a latest-candle rejection", "atr14": volatility}
 
 
 def scenario_invalidation(direction: str, scenario: str, technical: dict[str, Any]) -> dict[str, Any]:

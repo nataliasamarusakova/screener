@@ -234,7 +234,8 @@ def _merge_poll_state(remote_path: Path, local_path: Path) -> str:
 
 
 def _monthly_record_timestamp(record: dict[str, Any], *, record_type: str) -> datetime:
-    field = "evaluated_at" if record_type == "evaluation" else "event_at"
+    field = ("evaluated_at" if record_type == "evaluation" else
+             "rejected_at" if record_type == "pre_send_rejection" else "event_at")
     value = record.get(field)
     if value is None and record_type == "outcome":
         value = record.get("as_of_1h_open_time_ms")
@@ -249,6 +250,14 @@ def _monthly_identity(record: dict[str, Any], *, record_type: str) -> tuple[Any,
             str(record.get("scenario") or "").upper(),
             str(record.get("strategy_version") or ""),
             str(record.get("status") or "").upper(),
+            record.get("last_closed_1h_open_time_ms"),
+        )
+    if record_type == "pre_send_rejection":
+        return (
+            str(record.get("contract_type") or "").upper(),
+            str(record.get("event_key") or ""),
+            str(record.get("recipient_key") or ""),
+            str(record.get("reason") or "").upper(),
             record.get("last_closed_1h_open_time_ms"),
         )
     return (
@@ -266,8 +275,8 @@ def _merge_monthly_append_only(
     """Merge independent monthly audit streams by their domain identity.
 
     These streams are not part of snapshot manifests or SHA-256 validation.
-    Conflicting outcome identities fail closed. Evaluation identities collapse
-    repeated polls in the same closed 1H candle and retain the first branch copy.
+    Conflicting outcome identities fail closed. Evaluation and rejection identities
+    collapse runner duplicates and retain the first target/remote branch copy.
     """
     filename_pattern = re.compile(r"^\d{4}-\d{2}\.jsonl$")
     records_by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
@@ -279,15 +288,16 @@ def _merge_monthly_append_only(
                 continue
             for record in _read_jsonl(path, strict_tail=True):
                 key = _monthly_identity(record, record_type=record_type)
-                if not all(key[:5] if record_type == "evaluation" else key[:4]) or key[-1] is None:
+                identity_fields = key[:5] if record_type == "evaluation" else key[:4]
+                if not all(identity_fields) or key[-1] is None:
                     raise ValueError(f"Invalid {record_type} identity in {path}: {key!r}")
                 previous = records_by_key.get(key)
                 if previous is not None and _canonical(previous) != _canonical(record):
                     if record_type == "outcome":
                         raise ValueError(f"Conflicting {record_type} records for identity={key!r}")
-                    # Evaluation identity intentionally collapses multiple polls
-                    # within one closed 1H candle. Keep the first (target/remote)
-                    # record; it is an immutable diagnostic observation.
+                    # Evaluation and rejection identities intentionally collapse
+                    # runner-specific duplicates. Keep the first target/remote
+                    # record; rejected_at and market_price may differ by runner.
                     continue
                 records_by_key.setdefault(key, record)
 
@@ -419,6 +429,10 @@ def merge_state(source_dir: Path, target_dir: Path) -> None:
         source_dir / "signal_outcomes", target_dir / "signal_outcomes",
         record_type="outcome",
     )
+    pre_send_rejection_months = _merge_monthly_append_only(
+        source_dir / "pre_send_rejections", target_dir / "pre_send_rejections",
+        record_type="pre_send_rejection",
+    )
     candidate_observation_days = _merge_candidate_observations(
         source_dir / "candidate_observations", target_dir / "candidate_observations",
     )
@@ -435,6 +449,8 @@ def merge_state(source_dir: Path, target_dir: Path) -> None:
         _write_atomic(target_dir / "signal_evaluations" / month, content)
     for month, content in outcome_months.items():
         _write_atomic(target_dir / "signal_outcomes" / month, content)
+    for month, content in pre_send_rejection_months.items():
+        _write_atomic(target_dir / "pre_send_rejections" / month, content)
     for day, content in candidate_observation_days.items():
         _write_atomic(target_dir / "candidate_observations" / day, content)
     for month, content in universe_candle_months.items():

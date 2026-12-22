@@ -217,6 +217,7 @@ def evaluate_scenarios(
     m = row.market
     t = p1.get("thresholds", {})
     s = p1.get("scenario", {})
+    structure_cfg = p1.get("structure", {})
     technical = technical or {}
     history = history or []
     no_flags = _no_flags(row.quality_flags)
@@ -235,6 +236,19 @@ def evaluate_scenarios(
         _check("L/S 1D", _lt(m.ls_ratio_1d, float(t.get("ls_long_extreme", 2.5))), str(m.ls_ratio_1d), "< 2.5"),
         _check("Quality flags", no_flags, ", ".join(row.quality_flags) or "none", "none"),
     ]
+    if bool(structure_cfg.get("long_retest_require_bullish_4h", False)):
+        context_4h = technical.get("context_4h") if isinstance(technical.get("context_4h"), dict) else {}
+        ema20, ema50 = context_4h.get("ema20"), context_4h.get("ema50")
+        bullish_4h = (
+            bool(ema20 > ema50)
+            if isinstance(ema20, (int, float)) and not isinstance(ema20, bool)
+            and isinstance(ema50, (int, float)) and not isinstance(ema50, bool)
+            else None
+        )
+        checks.append(_check(
+            "4H EMA20/EMA50 bullish context", bullish_4h,
+            f"EMA20={ema20}; EMA50={ema50}", "EMA20 > EMA50; missing 4H history is UNKNOWN",
+        ))
     status, reason = "NOT_MET", ""
     if all(c.passed is True for c in checks):
         retest = technical.get("trend_retest_long", {})

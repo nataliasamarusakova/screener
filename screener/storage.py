@@ -43,6 +43,7 @@ class Store:
         self.candidate_observations_dir = self.data_dir / "candidate_observations"
         self.signal_outcomes_dir = self.data_dir / "signal_outcomes"
         self.universe_candles_1h_dir = self.data_dir / "universe_candles_1h"
+        self.pre_send_rejections_dir = self.data_dir / "pre_send_rejections"
         if create_files:
             for path in self.paths:
                 path.touch(exist_ok=True)
@@ -56,6 +57,7 @@ class Store:
         self._signal_outcome_keys: set[tuple[Any, ...]] | None = None
         self._signal_outcomes_cache: list[dict[str, Any]] | None = None
         self._universe_candle_keys: set[tuple[str, int]] | None = None
+        self._pre_send_rejection_keys: set[tuple[Any, ...]] | None = None
 
     @property
     def paths(self) -> tuple[Path, Path, Path, Path]:
@@ -1210,6 +1212,51 @@ class Store:
         self._signal_evaluation_keys.add(key)
         return True
 
+    @staticmethod
+    def _pre_send_rejection_key(record: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            str(record.get("contract_type") or "").upper(),
+            str(record.get("event_key") or ""),
+            str(record.get("recipient_key") or ""),
+            str(record.get("reason") or "").upper(),
+            record.get("last_closed_1h_open_time_ms"),
+        )
+
+    def record_pre_send_rejection(self, record: dict[str, Any]) -> bool:
+        """Append one pre-send rejection per event/recipient/reason/closed candle."""
+        required = (
+            "contract_type", "event_key", "recipient_key", "reason",
+            "last_closed_1h_open_time_ms", "rejected_at",
+        )
+        missing = [field for field in required if field not in record or record.get(field) is None]
+        if missing:
+            raise ValueError(f"Pre-send rejection missing required fields: {', '.join(missing)}")
+        normalized = dict(record)
+        normalized["contract_type"] = str(normalized["contract_type"]).upper()
+        normalized["event_key"] = str(normalized["event_key"])
+        normalized["recipient_key"] = str(normalized["recipient_key"])
+        normalized["reason"] = str(normalized["reason"]).upper()
+        normalized["last_closed_1h_open_time_ms"] = int(normalized["last_closed_1h_open_time_ms"])
+        if not normalized["event_key"] or not normalized["recipient_key"]:
+            raise ValueError("Pre-send rejection event_key and recipient_key must be non-empty")
+        stamp = self._as_utc_datetime(normalized["rejected_at"])
+        normalized["rejected_at"] = stamp.isoformat()
+        key = self._pre_send_rejection_key(normalized)
+        if self._pre_send_rejection_keys is None:
+            self._pre_send_rejection_keys = {
+                self._pre_send_rejection_key(item)
+                for item in self._read_monthly_jsonl(self.pre_send_rejections_dir)
+            }
+        if key in self._pre_send_rejection_keys:
+            return False
+        path = self._monthly_jsonl_path(self.pre_send_rejections_dir, stamp)
+        self._append_jsonl(path, normalized)
+        self._pre_send_rejection_keys.add(key)
+        return True
+
+    def pre_send_rejections(self) -> list[dict[str, Any]]:
+        return self._read_monthly_jsonl(self.pre_send_rejections_dir)
+
     def record_candidate_observation(self, record: dict[str, Any]) -> Path:
         """Persist one successful poll's 5-minute candidate/filters observation.
 
@@ -1439,6 +1486,7 @@ class Store:
         signal_outcome_retention_days: int = 365,
         candidate_observation_retention_days: int = 30,
         universe_candles_retention_days: int = 90,
+        pre_send_rejections_retention_days: int = 90,
     ) -> dict[str, int]:
         """Compact expired JSONL history without changing retained observations."""
         now = datetime.now(timezone.utc)
@@ -1605,10 +1653,15 @@ class Store:
             self.universe_candles_1h_dir, timestamp_field="open_time_ms",
             cutoff=now - timedelta(days=max(1, universe_candles_retention_days)),
         )
+        deleted_pre_send_rejections = self._prune_monthly_records(
+            self.pre_send_rejections_dir, timestamp_field="rejected_at",
+            cutoff=now - timedelta(days=max(1, pre_send_rejections_retention_days)),
+        )
         self._signal_evaluation_keys = None
         self._signal_outcome_keys = None
         self._signal_outcomes_cache = None
         self._universe_candle_keys = None
+        self._pre_send_rejection_keys = None
 
         return {
             "snapshots_deleted": deleted_snapshots,
@@ -1618,6 +1671,7 @@ class Store:
             "signal_outcomes_deleted": deleted_outcomes,
             "candidate_observations_deleted": deleted_candidate_observations,
             "universe_candles_1h_deleted": deleted_universe_candles,
+            "pre_send_rejections_deleted": deleted_pre_send_rejections,
         }
 
     def _prune_daily_records(
