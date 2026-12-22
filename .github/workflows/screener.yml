@@ -377,6 +377,10 @@ jobs:
               cp -a "data/$journal/." "$state_backup/$journal/"
             fi
           done
+          mkdir -p "$state_backup/pre_send_rejections"
+          if [[ -d data/pre_send_rejections ]]; then
+            cp -a data/pre_send_rejections/. "$state_backup/pre_send_rejections/"
+          fi
           copy_candidate_observations_daily "data/candidate_observations" "$state_backup/candidate_observations"
           mkdir -p "$state_backup/universe_candles_1h"
           if [[ -d "data/universe_candles_1h" ]]; then
@@ -429,6 +433,7 @@ jobs:
               notification_retention_days=180,
               candidate_observation_retention_days=30,
               universe_candles_retention_days=90,
+              pre_send_rejections_retention_days=90,
           )
           PY
 
@@ -445,6 +450,9 @@ jobs:
                   git add "data/$journal/"
                 fi
               done
+              if [[ -d data/pre_send_rejections ]]; then
+                git add -A data/pre_send_rejections/
+              fi
               if [[ -d data/candidate_observations ]]; then
                 # The directory is schema-restricted to UTC YYYY-MM-DD.jsonl
                 # journals by Store and merge_state. Stage additions, edits and
@@ -480,6 +488,11 @@ jobs:
                   cp -a "data/$journal/." "$state_backup/$journal/"
                 fi
               done
+              rm -rf "$state_backup/pre_send_rejections"
+              mkdir -p "$state_backup/pre_send_rejections"
+              if [[ -d data/pre_send_rejections ]]; then
+                cp -a data/pre_send_rejections/. "$state_backup/pre_send_rejections/"
+              fi
               rm -rf "$state_backup/candidate_observations"
               copy_candidate_observations_daily "data/candidate_observations" "$state_backup/candidate_observations"
               rm -rf "$state_backup/universe_candles_1h"
