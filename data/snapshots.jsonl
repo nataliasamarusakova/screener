@@ -1,2 +1,3 @@
 {"contract_type":"PERPETUAL","fetched_at":"2026-12-22T13:31:25.894167+00:00","record_type":"snapshot","row_count":91,"snapshot_hash":"702aabead61cc20df3cdcfcf0e707f44f876f3b7328fd9147ce3cb0d9b06c670","snapshot_id":"42b4540734e949b3ae31ea39476ee12a"}
 {"contract_type":"PERPETUAL","fetched_at":"2026-12-22T17:31:27.419542+00:00","record_type":"snapshot","row_count":88,"snapshot_hash":"096903964e2b034d3e4c98456c0f8d30383ebbb1d49355343b77c0a3570629ba","snapshot_id":"2f42dad5095a40df87648bc16cf9cfcc"}
+{"contract_type":"PERPETUAL","fetched_at":"2026-12-22T21:35:56.615583+00:00","record_type":"snapshot","row_count":90,"snapshot_hash":"10f5a47434ee2c92e2966da949da3d158456aced342c20c5ce80253e76676bb7","snapshot_id":"e2a7d444067344cabbf1425cf7c0925c"}
