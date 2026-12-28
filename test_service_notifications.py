@@ -321,7 +321,7 @@ def test_scan_pipeline_dry_run_and_unchanged_snapshot_suppression(tmp_path, monk
     scraped.missing_required_columns = ["oi_usd"]
     incomplete = service.run_scan_once(settings, dry_run=True)
     assert incomplete["snapshot_saved"] is False  # dry-run remains read-only
-    assert any("legacy P1 diagnostic fields are missing" in warning for warning in incomplete["stats"].warnings)
+    assert any("P1 diagnostic fields are missing" in warning for warning in incomplete["stats"].warnings)
     assert len(Store(settings.data_dir).recent_symbol_history("ALT0USDT_PERP.A", limit=10)) == 1
 
 
@@ -904,14 +904,14 @@ def test_latest_opposite_candidate_uses_confirmation_time_not_event_key_or_pivot
         checks=[Check("x", True, "ok", "rule")], quality_flags=[], status="CONFIRMED_SIGNAL",
         technical={"higher_low": {
             "latest_open_time_ms": 1_700_000_000_000,
-            "confirmation_open_time_ms": 1_700_000_007_200,
-            "confirmation_close_time_ms": 1_700_000_010_799,
+            "confirmation_open_time_ms": 1_700_007_200_000,
+            "confirmation_close_time_ms": 1_700_010_799_999,
         }},
     )
     newer_lexically_smaller = ScenarioResult(
         symbol="ALTUSDT_PERP", name="ALT", scenario="LONG A — Trend", direction="LONG",
         checks=[Check("x", True, "ok", "rule")], quality_flags=[], status="CONFIRMED_SIGNAL",
-        technical={"trend_retest_long": {"retest_open_time_ms": 1_700_000_003_600}},
+        technical={"trend_retest_long": {"retest_open_time_ms": 1_700_003_600_000}},
     )
     old_candidate = (older_lexically_larger, None, ("g1", "Z|LONG D|older", "f1", 1.0))
     new_candidate = (newer_lexically_smaller, None, ("g2", "A|LONG A|newer", "f2", 1.0))
@@ -1093,7 +1093,7 @@ def test_unchanged_coinalyze_poll_still_allows_fresh_1h_entry_processing(tmp_pat
     import json
     observation_files = list((settings.data_dir / "candidate_observations").glob("*.jsonl"))
     assert len(observation_files) == 1
-    assert observation_files[0].name == f"{fetched_at:%Y-%m-%d}.jsonl"
+    assert observation_files[0].name == f"{fetched_at:%Y-%m-%d-%H}.jsonl"
     observation = json.loads(observation_files[0].read_text(encoding="utf-8").splitlines()[0])
     assert observation["row_count"] == len(rows)
     assert observation["coinalyze_unchanged_vs_last_poll"] is True
@@ -2894,9 +2894,12 @@ def test_signal_open_telemetry_persists_descriptive_entry_and_market_context_onl
         technical={
             "last_closed_1h": {"close": 100.0, "close_time_ms": anchor_ms + 3_599_999},
             "pre_send_market_price": 101.0,
+            "pre_send_market_price_at_ms":anchor_ms+3600000,
+            "send_attempt_at_ms":anchor_ms+3600000,
             "pre_send_market_price_source": "BINANCE_BEST_ASK",
             "higher_low": {
                 "latest_low": 90.0, "latest_open_time_ms": anchor_ms,
+                "confirmation_close_time_ms":anchor_ms+3599999,
                 "extension_atr": 1.4, "atr14": 11.0 / 1.4,
             },
             "market_context": {
@@ -2921,7 +2924,9 @@ def test_signal_open_telemetry_persists_descriptive_entry_and_market_context_onl
         active_sibling_count=2, sibling_scenarios=["LONG A", "LONG D", "LONG A"],
     )
     assert telemetry["extension_atr_at_sent"] == 1.4
-    assert telemetry["structure_age_minutes_at_sent"] == 60.0
+    assert telemetry["structure_age_minutes_at_sent"] == pytest.approx(1/60000)
+    assert telemetry["structure_age_anchor"] == "confirmation_close"
+    assert telemetry["structure_identity_anchor_ms"] == anchor_ms
     assert telemetry["drift_r_at_sent"] == pytest.approx(1.0 / 11.0)
     assert telemetry["spot_vs_futures_flow_conflict_1h"] is True
     assert telemetry["spot_unavailable_at_sent"] is False
@@ -3855,7 +3860,7 @@ def test_collect_notifications_persists_guard_rejection_with_hmac_recipient_only
     assert records[0]["is_reversal"] is False
     assert records[0]["recipient_key"].startswith("hmac-sha256:")
     assert records[0]["recipient_key"] != "123456789"
-    serialized = (store.pre_send_rejections_dir / f"{datetime.now(timezone.utc):%Y-%m}.jsonl").read_text()
+    serialized = (store.pre_send_rejections_dir / f"{datetime.now(timezone.utc):%Y-%m-%d-%H}.jsonl").read_text()
     assert "123456789" not in serialized
 
 @pytest.mark.parametrize(

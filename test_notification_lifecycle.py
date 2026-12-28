@@ -828,6 +828,11 @@ def test_reversal_recovers_new_active_state_after_crash_between_old_and_new_writ
     _activate_short(store, row)
     new_long = _confirmed_result(row, "LONG", "LONG A", level=0.7500, close=0.7700)
 
+    from types import SimpleNamespace
+    class QuoteClient:
+        def fetch_book_ticker(self, *args, **kwargs):
+            return {"best_bid":.7699,"best_ask":.7700,"event_time_ms":int(datetime.now(timezone.utc).timestamp()*1000)}
+    quote_client=QuoteClient()
     original_record = store.record_notification
     crashed = {"done": False}
 
@@ -841,7 +846,7 @@ def test_reversal_recovers_new_active_state_after_crash_between_old_and_new_writ
     with pytest.raises(RuntimeError, match="OLD_STATE=REVERSED"):
         _collect_notifications(
             [new_long], rows, _settings(), store, True, False, contract_type="PERPETUAL",
-            fetched_at=datetime.now(timezone.utc),
+            fetched_at=datetime.now(timezone.utc),binance_client=quote_client,
         )
 
     # The reversal message and old terminal state are durable, but the new ACTIVE
@@ -854,7 +859,7 @@ def test_reversal_recovers_new_active_state_after_crash_between_old_and_new_writ
     store.record_notification = original_record
     second = _collect_notifications(
         [new_long], rows, _settings(), store, True, False, contract_type="PERPETUAL",
-        fetched_at=datetime.now(timezone.utc),
+        fetched_at=datetime.now(timezone.utc),binance_client=quote_client,
     )
 
     assert second == []

@@ -509,10 +509,10 @@ def test_run_scan_aborts_before_later_symbol_after_binance_ip_ban(tmp_path, monk
         missing_columns=[],
         source_url=settings.coinalyze_url,
     )
-    fetch_kwargs = {}
+    fetch_kwargs = []
 
     def fake_fetch_table(**kwargs):
-        fetch_kwargs.update(kwargs)
+        fetch_kwargs.append(kwargs)
         return scraped
 
     monkeypatch.setattr(service_module, "fetch_table", fake_fetch_table)
@@ -533,9 +533,11 @@ def test_run_scan_aborts_before_later_symbol_after_binance_ip_ban(tmp_path, monk
         service_module.run_scan_once(settings, dry_run=False)
 
     assert calls == ["AAAUSDT_PERP"]
-    assert fetch_kwargs["timeout_ms"] == settings.coinalyze_timeout_ms
-    assert fetch_kwargs["page_attempts"] == 3
-    assert fetch_kwargs["retry_backoff_sec"] == 3.0
+    assert fetch_kwargs[0]["timeout_ms"] == settings.coinalyze_timeout_ms
+    assert len(fetch_kwargs) == 2 and fetch_kwargs[1]["timeout_ms"] == 15_000
+    assert fetch_kwargs[1]["page_attempts"] == 1
+    assert fetch_kwargs[0]["page_attempts"] == 3
+    assert fetch_kwargs[0]["retry_backoff_sec"] == 3.0
     assert Store(settings.data_dir).binance_cooldown_remaining() > 0
 
 

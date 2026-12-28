@@ -55,7 +55,7 @@ def test_dynamic_history_skips_invalid_records_at_utc_midnight(tmp_path):
     past = now-timedelta(minutes=30)
     rec = dict(fetched_at=past.isoformat(),contract_type="PERPETUAL",universe_coverage="FULL",
                symbols=[None,dict(symbol="X",market=dict(price=5,oi_chg24_pct=1),derived=dict(quality_flags=[]))])
-    (tmp_path/"2026-12-27.jsonl").write_bytes(b'null\n\xff\n'+json.dumps(rec).encode()+b'\n')
+    (tmp_path/"2026-12-27-21.jsonl").write_bytes(b'null\n\xff\n'+json.dumps(rec).encode()+b'\n')
     changes = build_dynamics(tmp_path,now,"PERPETUAL",[dict(symbol="X",price=7,oi_chg24_pct=2)],
                              {"X"},min_rank_rows=1)["X"]["changes"]
     assert changes["price:15m"]["value"]==2

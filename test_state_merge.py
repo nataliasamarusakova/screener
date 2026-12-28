@@ -11,6 +11,13 @@ from screener.models import MarketRow
 from screener.storage import Store
 
 
+@pytest.fixture(autouse=True)
+def fresh_schema_fixtures(tmp_path):
+    from screener.state_schema import ensure_state_schema
+    for folder in ("remote","local","target","remote-old","local-new","target-pruned"):
+        ensure_state_schema(tmp_path/folder,create=True)
+
+
 def _write_jsonl(path: Path, records: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("".join(json.dumps(item, sort_keys=True, separators=(",", ":")) + "\n" for item in records))
@@ -61,7 +68,7 @@ def test_merge_state_preserves_concurrent_snapshots_notifications_and_latest_pol
         "schema_version": 1,
         "contracts": {"PERPETUAL": {"snapshot_hash": "new", "polled_at": "2026-11-16T10:05:00+00:00"}},
     }))
-    target.mkdir()
+    target.mkdir(exist_ok=True)
     for file in ("snapshots.jsonl", "market_rows.jsonl", "notifications.jsonl", "poll_state.json"):
         (target / file).write_bytes((remote / file).read_bytes())
 
@@ -88,9 +95,9 @@ def test_merge_state_preserves_concurrent_snapshots_notifications_and_latest_pol
 
 def test_merge_state_keeps_latest_binance_cooldown_from_either_runner(tmp_path):
     remote, local, target = tmp_path / "remote", tmp_path / "local", tmp_path / "target"
-    remote.mkdir()
-    local.mkdir()
-    target.mkdir()
+    remote.mkdir(exist_ok=True)
+    local.mkdir(exist_ok=True)
+    target.mkdir(exist_ok=True)
     for folder, cooldown in ((remote, "2026-11-17T09:10:00+00:00"), (local, "2026-11-17T09:15:00+00:00")):
         (folder / "poll_state.json").write_text(json.dumps({
             "schema_version": 1,
@@ -115,7 +122,7 @@ def test_merge_state_rejects_conflicting_duplicate_snapshot_manifest(tmp_path):
     _write_jsonl(local / "market_rows.jsonl", [row])
     _write_jsonl(remote / "notifications.jsonl", [])
     _write_jsonl(local / "notifications.jsonl", [])
-    target.mkdir()
+    target.mkdir(exist_ok=True)
     for file in ("snapshots.jsonl", "market_rows.jsonl", "notifications.jsonl"):
         (target / file).write_bytes((remote / file).read_bytes())
 
@@ -133,7 +140,7 @@ def test_merge_state_discards_uncommitted_market_rows_without_snapshot_manifest(
     orphan = {**row, "snapshot_id": "orphan-id"}
     _write_jsonl(local / "market_rows.jsonl", [orphan])
     _write_jsonl(local / "notifications.jsonl", [])
-    target.mkdir()
+    target.mkdir(exist_ok=True)
     for file in ("snapshots.jsonl", "market_rows.jsonl", "notifications.jsonl"):
         (target / file).write_bytes((remote / file).read_bytes())
 
@@ -144,9 +151,9 @@ def test_merge_state_discards_uncommitted_market_rows_without_snapshot_manifest(
 
 def test_merge_state_rejects_conflicting_poll_states_with_same_timestamp(tmp_path):
     remote, local, target = tmp_path / "remote", tmp_path / "local", tmp_path / "target"
-    remote.mkdir()
-    local.mkdir()
-    target.mkdir()
+    remote.mkdir(exist_ok=True)
+    local.mkdir(exist_ok=True)
+    target.mkdir(exist_ok=True)
     timestamp = "2026-11-16T10:00:00+00:00"
     (remote / "poll_state.json").write_text(json.dumps({
         "schema_version": 1,
@@ -172,7 +179,7 @@ def test_merge_state_fails_closed_on_unterminated_notification_tail(tmp_path):
     (local / "snapshots.jsonl").write_bytes(b"{\"partial\":")
     (local / "market_rows.jsonl").write_bytes(b"")
     (local / "notifications.jsonl").write_bytes(b"{\"record_type\":\"notification\"")
-    target.mkdir()
+    target.mkdir(exist_ok=True)
     for file in ("snapshots.jsonl", "market_rows.jsonl", "notifications.jsonl"):
         (target / file).write_bytes((remote / file).read_bytes())
 
@@ -190,7 +197,7 @@ def test_merge_state_fails_closed_on_unterminated_notification_tail(tmp_path):
 def test_merge_state_fails_on_malformed_jsonl_in_middle_of_file(tmp_path):
     remote, local, target = tmp_path / "remote", tmp_path / "local", tmp_path / "target"
     for folder in (remote, local, target):
-        folder.mkdir()
+        folder.mkdir(exist_ok=True)
     valid, _row = _snapshot("valid", "2026-11-16T10:00:00+00:00", "BTCUSDT_PERP", "Bitcoin")
     (remote / "snapshots.jsonl").write_text(json.dumps(valid) + "\nnot-json\n")
     for folder in (remote, local):
@@ -218,7 +225,7 @@ def test_pruning_after_state_merge_removes_expired_remote_snapshots(tmp_path):
     _write_jsonl(local / "snapshots.jsonl", [new_manifest])
     _write_jsonl(local / "market_rows.jsonl", [new_row])
     _write_jsonl(local / "notifications.jsonl", [])
-    target.mkdir()
+    target.mkdir(exist_ok=True)
     for name in ("snapshots.jsonl", "market_rows.jsonl", "notifications.jsonl"):
         (target / name).write_bytes((remote / name).read_bytes())
 
@@ -262,9 +269,9 @@ def test_merge_monthly_evaluation_and_outcome_streams_independently(tmp_path):
     }])
     remote.mkdir(exist_ok=True)
     local.mkdir(exist_ok=True)
-    target.mkdir()
+    target.mkdir(exist_ok=True)
     for folder in ("signal_evaluations", "signal_outcomes"):
-        (target / folder).mkdir()
+        (target / folder).mkdir(exist_ok=True)
         for month_file in (remote / folder).glob("*.jsonl"):
             _write_jsonl(target / folder / month_file.name, [json.loads(line) for line in month_file.read_text().splitlines()])
 
@@ -321,17 +328,17 @@ def test_merge_state_merges_candidate_observations_idempotently_and_rejects_conf
         "fetched_at": "2026-12-06T19:05:00+00:00", "contract_type": "PERPETUAL",
         "row_count": 1, "symbols": [{"symbol": "ETHUSDT_PERP", "scenarios": []}],
     }
-    daily_name = "2026-12-06.jsonl"
-    _write_jsonl(remote / "candidate_observations" / daily_name, [remote_record])
-    _write_jsonl(local / "candidate_observations" / daily_name, [local_record])
-    target.mkdir()
-    (target / "candidate_observations").mkdir()
-    (target / "candidate_observations" / daily_name).write_bytes(
-        (remote / "candidate_observations" / daily_name).read_bytes()
+    hourly_name = "2026-12-06-19.jsonl"
+    _write_jsonl(remote / "candidate_observations" / hourly_name, [remote_record])
+    _write_jsonl(local / "candidate_observations" / hourly_name, [local_record])
+    target.mkdir(exist_ok=True)
+    (target / "candidate_observations").mkdir(exist_ok=True)
+    (target / "candidate_observations" / hourly_name).write_bytes(
+        (remote / "candidate_observations" / hourly_name).read_bytes()
     )
 
     merge_state(local, target)
-    merged_path = target / "candidate_observations" / daily_name
+    merged_path = target / "candidate_observations" / "2026-12-06-19.jsonl"
     merged = [json.loads(line) for line in merged_path.read_text().splitlines()]
     assert [item["fetched_at"] for item in merged] == [stamp, local_record["fetched_at"]]
 
@@ -340,31 +347,31 @@ def test_merge_state_merges_candidate_observations_idempotently_and_rejects_conf
     assert merged_path.read_bytes() == before
 
     conflicting = {**remote_record, "row_count": 2}
-    _write_jsonl(local / "candidate_observations" / daily_name, [conflicting])
+    _write_jsonl(local / "candidate_observations" / hourly_name, [conflicting])
     with pytest.raises(ValueError, match="Conflicting candidate observations"):
         merge_state(local, target)
 
 
 def test_merge_state_rejects_monthly_candidate_observation_file(tmp_path):
     remote, target = tmp_path / "remote", tmp_path / "target"
-    remote.mkdir()
-    target.mkdir()
+    remote.mkdir(exist_ok=True)
+    target.mkdir(exist_ok=True)
     _write_jsonl(remote / "candidate_observations" / "2026-12.jsonl", [])
 
-    with pytest.raises(ValueError, match="only UTC daily YYYY-MM-DD.jsonl"):
+    with pytest.raises(ValueError, match="only UTC hourly YYYY-MM-DD-HH.jsonl"):
         merge_state(remote, target)
 
 
 def test_merge_state_rejects_candidate_observation_in_wrong_utc_day_file(tmp_path):
     remote, target = tmp_path / "remote", tmp_path / "target"
-    remote.mkdir()
-    target.mkdir()
+    remote.mkdir(exist_ok=True)
+    target.mkdir(exist_ok=True)
     record = {
         "record_type": "candidate_observation", "schema_version": 1,
         "fetched_at": "2026-12-06T19:00:00+00:00", "contract_type": "PERPETUAL",
         "row_count": 0, "symbols": [],
     }
-    _write_jsonl(remote / "candidate_observations" / "2026-12-07.jsonl", [record])
+    _write_jsonl(remote / "candidate_observations" / "2026-12-07-19.jsonl", [record])
 
     with pytest.raises(ValueError, match="timestamp does not match UTC file date"):
         merge_state(remote, target)
@@ -372,8 +379,8 @@ def test_merge_state_rejects_candidate_observation_in_wrong_utc_day_file(tmp_pat
 
 def test_merge_state_merges_universe_candles_1h_idempotently_and_rejects_conflicts(tmp_path):
     remote, target = tmp_path / "remote", tmp_path / "target"
-    remote.mkdir()
-    target.mkdir()
+    remote.mkdir(exist_ok=True)
+    target.mkdir(exist_ok=True)
     c1 = {
         "symbol": "BTCUSDT", "open_time_ms": 1_796_688_000_000,
         "close_time_ms": 1_796_691_599_999, "open": 47000.0, "high": 47200.0,
@@ -403,7 +410,7 @@ def test_merge_state_merges_universe_candles_1h_idempotently_and_rejects_conflic
         merge_state(remote, target)
 
 
-def test_merge_pre_send_rejections_keeps_first_duplicate_identity(tmp_path):
+def test_merge_pre_send_rejections_retains_distinct_attempts(tmp_path):
     remote, local, target = tmp_path / "remote", tmp_path / "local", tmp_path / "target"
     key = {
         "contract_type": "PERPETUAL", "event_key": "BTC|SHORT A|event-1",
@@ -412,15 +419,17 @@ def test_merge_pre_send_rejections_keeps_first_duplicate_identity(tmp_path):
     }
     first = {**key, "rejected_at": "2026-12-01T00:00:00+00:00", "market_price": 100.0}
     second = {**key, "rejected_at": "2026-12-01T00:00:02+00:00", "market_price": 101.0}
-    _write_jsonl(remote / "pre_send_rejections" / "2026-12.jsonl", [first])
-    _write_jsonl(local / "pre_send_rejections" / "2026-12.jsonl", [second])
+    _write_jsonl(remote / "pre_send_rejections" / "2026-12-01-00.jsonl", [first])
+    _write_jsonl(local / "pre_send_rejections" / "2026-12-01-00.jsonl", [second])
     for folder in (remote, local, target):
         _write_jsonl(folder / "snapshots.jsonl", [])
         _write_jsonl(folder / "market_rows.jsonl", [])
         _write_jsonl(folder / "notifications.jsonl", [])
     target.mkdir(exist_ok=True)
-    _write_jsonl(target / "pre_send_rejections" / "2026-12.jsonl", [first])
+    _write_jsonl(target / "pre_send_rejections" / "2026-12-01-00.jsonl", [first])
 
     merge_state(local, target)
-    merged = [json.loads(line) for line in (target / "pre_send_rejections" / "2026-12.jsonl").read_text().splitlines()]
-    assert merged == [first]
+    merged = [json.loads(line) for line in (target / "pre_send_rejections" / "2026-12-01-00.jsonl").read_text().splitlines()]
+    assert merged == [first, second]
+    merge_state(local,target)
+    assert [json.loads(line) for line in (target / "pre_send_rejections" / "2026-12-01-00.jsonl").read_text().splitlines()] == merged

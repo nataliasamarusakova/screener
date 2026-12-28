@@ -754,7 +754,7 @@ def test_scan_marks_failed_and_never_analyzes_old_data_when_coinalyze_is_unavail
         coinalyze_chat_sid="chat-session",
         coinalyze_max_pages=20,
         coinalyze_headless=True,
-        coinalyze_timeout_ms=45_000,
+        coinalyze_timeout_ms=45_000, telegram_chat_ids=[],
     )
 
     def unavailable_source(**_kwargs):
@@ -762,12 +762,13 @@ def test_scan_marks_failed_and_never_analyzes_old_data_when_coinalyze_is_unavail
 
     monkeypatch.setattr(service_module, "fetch_table", unavailable_source)
 
-    with pytest.raises(CoinalyzeError, match="unavailable after retries"):
-        service_module.run_scan_once(settings, dry_run=False)
+    result = service_module.run_scan_once(settings, dry_run=False)
+    assert result["status"] == "COINALYZE_SOURCE_ERROR_MAINTENANCE_OK"
+    assert not result["poll_state_updated"] and not result["notifications"]
 
     run_records = [json.loads(line) for line in (data_dir / "runs.jsonl").read_text().splitlines()]
     assert [record["record_type"] for record in run_records] == ["run_started", "run_finished"]
-    assert run_records[-1]["status"] == "FAILED"
+    assert run_records[-1]["status"] == "COINALYZE_SOURCE_ERROR_MAINTENANCE_OK"
     assert run_records[-1]["row_count"] == 0
     assert (data_dir / "notifications.jsonl").read_text() == ""
 

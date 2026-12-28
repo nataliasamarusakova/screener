@@ -56,7 +56,7 @@ def test_workflow_queues_pending_runs_and_does_not_commit_per_run_journal():
     gitignore = (root / ".gitignore").read_text()
     assert "queue: single" in workflow
     assert "cancel-in-progress: false" in workflow
-    assert "git add data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl" in workflow
+    assert "git add data/state_schema.json data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl" in workflow
     assert 'if [[ -f data/poll_state.json ]]; then' in workflow
     assert 'git add data/poll_state.json' in workflow
     assert workflow.count('for journal in signal_evaluations signal_outcomes') == 3
@@ -66,12 +66,12 @@ def test_workflow_queues_pending_runs_and_does_not_commit_per_run_journal():
     assert 'data/pre_send_rejections' in workflow
     assert 'cp -a "data/$journal/." "$state_backup/$journal/"' in workflow
     assert 'rm -rf "$state_backup/$journal"' in workflow
-    assert 'copy_candidate_observations_daily "data/candidate_observations" "$state_backup/candidate_observations"' in workflow
-    assert 'for journal in "$source_dir"/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].jsonl' in workflow
+    assert 'copy_candidate_observations_hourly "data/candidate_observations" "$state_backup/candidate_observations"' in workflow
+    assert 'for journal in "$source_dir"/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-[0-9][0-9].jsonl' in workflow
     assert 'cp -a "data/candidate_observations/."' not in workflow
-    assert "git add data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl data/runs.jsonl" not in workflow
-    assert "touch data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl" in workflow
-    assert "git rm --cached -f data/runs.jsonl" in workflow
+    assert "git add data/state_schema.json data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl data/runs.jsonl" not in workflow
+    assert "cp data/state_schema.json data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl" in workflow
+    assert "git rm --cached -f data/runs.jsonl" not in workflow
     assert "data/runs.jsonl" in gitignore
     assert "python -m screener.merge_state --source" in workflow
     assert "for attempt in 1 2 3 4 5" in workflow
@@ -107,7 +107,7 @@ def test_workflow_prunes_after_remote_and_runner_state_are_merged():
     workflow = (Path(__file__).resolve().parent / ".github/workflows/screener.yml").read_text()
     merge_at = workflow.index("python -m screener.merge_state --source")
     prune_at = workflow.index('Store(Path("data"), create_files=False).prune', merge_at)
-    stage_at = workflow.index("git add data/snapshots.jsonl", merge_at)
+    stage_at = workflow.index("git add data/state_schema.json", merge_at)
     assert merge_at < prune_at < stage_at
 
 
@@ -156,17 +156,13 @@ def test_clean_start_release_contract_is_not_part_of_recurring_pytest():
     assert not any("clean_start_package" in name or "idempotent_clean_start" in name for name in names)
 
 
-def test_clean_start_marker_is_removed_only_after_successful_reset_and_merge():
+def test_only_current_state_schema_can_be_persisted_without_destructive_reset():
     workflow = (Path(__file__).resolve().parent / ".github/workflows/screener.yml").read_text()
-    marker = workflow.index("if [[ -f .clean_start_pending ]]; then")
-    reset = workflow.index("git reset --hard FETCH_HEAD", marker - 500)
-    clear = workflow.index("rm -rf data", marker)
-    merge = workflow.index('python -m screener.merge_state --source "$state_backup" --target data', marker)
-    remove_marker = workflow.index("rm -f .clean_start_pending", marker)
-    stage = workflow.index("git add -A data .clean_start_pending", marker)
-    assert reset < marker < clear < merge < remove_marker < stage
-    assert 'data/universe_candles_1h' in workflow
-    assert 'git add "data/universe_candles_1h/"' in workflow
+    assert ".clean_start_pending" not in workflow
+    assert "rm -rf data" not in workflow
+    assert "if [[ ! -f data/state_schema.json ]]" in workflow
+    assert "git add data/state_schema.json" in workflow
+    assert 'python -m screener.merge_state --source "$state_backup" --target data' in workflow
 
 
 def test_candidate_observation_deletions_are_staged(tmp_path):

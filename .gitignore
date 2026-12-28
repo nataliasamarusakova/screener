@@ -5,7 +5,7 @@ __pycache__/
 playwright/.cache/
 
 # Per-invocation diagnostics are local to a runner. Runtime journals are created fresh
-# and persisted by the workflow after the first clean-start reset.
+# and persisted by the workflow after the first live run.
 data/runs.jsonl
 
 # Explicitly generated recovery backups from rearm_failed_notification.py

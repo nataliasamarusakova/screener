@@ -155,12 +155,12 @@ def test_shadow_fee_defaults_and_side_specific_overrides(tmp_path: Path, monkeyp
     assert configured.shadow_notional_usd == 2_500.0
 
 
-def test_obsolete_single_fee_setting_is_rejected(tmp_path: Path, monkeypatch):
+def test_current_fee_fields_are_independent(tmp_path: Path, monkeypatch):
     _set_required_secrets(monkeypatch)
-    monkeypatch.setenv("TRADING_FEE_BPS_PER_SIDE", "5")
-
-    with pytest.raises(ValueError, match="TRADING_FEE_BPS_PER_SIDE is no longer supported"):
-        load_settings(tmp_path)
+    monkeypatch.setenv("MAKER_FEE_BPS", "1")
+    monkeypatch.setenv("TAKER_FEE_BPS", "7")
+    settings=load_settings(tmp_path)
+    assert settings.maker_fee_bps == 1 and settings.taker_fee_bps == 7
 
 
 def test_blank_numeric_environment_values_use_clean_defaults(tmp_path: Path, monkeypatch):

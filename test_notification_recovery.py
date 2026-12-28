@@ -20,6 +20,8 @@ def _record(event_key: str, status: str = "FAILED") -> dict:
 
 
 def test_rearm_failed_notification_is_read_only_by_default(tmp_path):
+    from screener.state_schema import ensure_state_schema
+    ensure_state_schema(tmp_path,create=True)
     path = tmp_path / "notifications.jsonl"
     path.write_text(json.dumps(_record("FAILED|event-1")) + "\n")
 
@@ -34,6 +36,8 @@ def test_rearm_failed_notification_is_read_only_by_default(tmp_path):
 
 
 def test_rearm_failed_notification_removes_only_exact_failed_record_and_backs_up(tmp_path):
+    from screener.state_schema import ensure_state_schema
+    ensure_state_schema(tmp_path,create=True)
     path = tmp_path / "notifications.jsonl"
     rows = [_record("FAILED|event-1"), _record("FAILED|event-2")]
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
@@ -51,6 +55,8 @@ def test_rearm_failed_notification_removes_only_exact_failed_record_and_backs_up
 
 
 def test_rearm_failed_notification_refuses_sent_or_unknown_events(tmp_path):
+    from screener.state_schema import ensure_state_schema
+    ensure_state_schema(tmp_path,create=True)
     path = tmp_path / "notifications.jsonl"
     rows = [_record("event-1"), _record("event-1", status="SENT")]
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))

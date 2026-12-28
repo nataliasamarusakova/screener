@@ -151,7 +151,7 @@ def test_storage_files_include_expected_jsonl_history(tmp_path):
         "snapshots.jsonl",
         "market_rows.jsonl",
         "notifications.jsonl",
-        "runs.jsonl",
+        "runs.jsonl", "state_schema.json",
     }
     assert {path.name for path in data_dir.iterdir()} == expected
     assert not list(data_dir.glob("*.sqlite*"))
@@ -403,7 +403,7 @@ def test_notification_lookup_is_scoped_by_recipient_and_contract_type(tmp_path):
 
 
 
-def test_new_and_canceled_statuses_are_not_treated_as_active(tmp_path):
+def test_new_and_cancelled_statuses_are_not_treated_as_active(tmp_path):
     store = Store(tmp_path / "non-active-states")
     group = "BTCUSDT_PERP.A|LONG A — Trend Continuation"
     store.record_notification(
@@ -418,7 +418,7 @@ def test_new_and_canceled_statuses_are_not_treated_as_active(tmp_path):
     )
     store.record_notification(
         "cancelled-event", 2, recipient_key="recipient-a", event_group=group,
-        fingerprint="active-fingerprint", event_state="CANCELED", direction="LONG",
+        fingerprint="active-fingerprint", event_state="CANCELLED", direction="LONG",
         invalidation_level=70_000, contract_type="PERPETUAL", delivery_status="SENT",
     )
 
@@ -509,7 +509,7 @@ def test_notification_record_requires_current_recipient_and_contract_scope(tmp_p
         store.record_notification("event", 1, contract_type="PERPETUAL")
 
 
-def test_active_notifications_ignore_records_without_current_schema_fields(tmp_path):
+def test_invalid_notification_schema_fails_closed_and_preserves_bytes(tmp_path):
     store = Store(tmp_path / "strict-active-schema")
     group = "BTCUSDT_PERP.A|LONG A — Trend Continuation"
     now = datetime.now(timezone.utc).isoformat()
@@ -534,11 +534,13 @@ def test_active_notifications_ignore_records_without_current_schema_fields(tmp_p
         "delivery_status": "SENT", "sent_at": now,
     })
 
-    active = store.active_notification_states(recipient_keys=["recipient-a"])
-
-    assert active == []
-    store.prune()
-    assert list(Store._read_jsonl(store.notifications_path)) == []
+    import pytest
+    before=store.notifications_path.read_bytes()
+    with pytest.raises(ValueError, match="Invalid notification schema"):
+        store.active_notification_states(recipient_keys=["recipient-a"])
+    with pytest.raises(ValueError, match="Invalid notification schema"):
+        store.prune()
+    assert store.notifications_path.read_bytes() == before
 
 
 def test_notification_storage_exposes_only_current_schema_api(tmp_path):
@@ -650,20 +652,19 @@ def test_cancelled_setup_requires_a_newer_trigger_anchor_for_same_pair_direction
 
 
 
-def test_canceled_spelling_is_also_used_for_reentry_cooldown(tmp_path):
+def test_noncurrent_cancellation_alias_is_rejected_without_state_change(tmp_path):
     store = Store(tmp_path / "canceled-alias")
     group = "ALTUSDT_PERP|LONG A — Trend Continuation"
     close_time_ms = 1_800_000_000_000
-    store.record_notification(
-        f"CANCEL|{group}|old-anchor|{close_time_ms}", 1,
-        recipient_key="recipient-a", contract_type="PERPETUAL",
-        event_group=group, fingerprint="fingerprint", event_state="CANCELED",
-        direction="LONG", invalidation_level=1.25, delivery_status="SENT",
-    )
-
-    assert store.latest_cancelled_close_time_ms(
-        "ALTUSDT_PERP", "LONG", recipient_key="recipient-a", contract_type="PERPETUAL"
-    ) == close_time_ms
+    import pytest
+    with pytest.raises(ValueError, match="Unsupported notification state"):
+        store.record_notification(
+            f"CANCEL|{group}|old-anchor|{close_time_ms}", 1,
+            recipient_key="recipient-a", contract_type="PERPETUAL",
+            event_group=group, fingerprint="fingerprint", event_state="CANCELED",
+            direction="LONG", invalidation_level=1.25, delivery_status="SENT",
+        )
+    assert store.notifications_path.read_bytes() == b""
 
 
 def test_new_notification_state_does_not_mask_existing_active_lifecycle(tmp_path):
@@ -999,7 +1000,7 @@ def test_five_minute_candidate_observations_are_separate_from_independent_snapsh
     assert store.snapshot_due(now, interval_hours=4, contract_type="PERPETUAL") is False
 
     observation_files = list((tmp_path / "data" / "candidate_observations").glob("*.jsonl"))
-    assert [path.name for path in observation_files] == [f"{now:%Y-%m-%d}.jsonl"]
+    assert [path.name for path in observation_files] == [f"{now:%Y-%m-%d-%H}.jsonl"]
     saved = json.loads(observation_files[0].read_text().splitlines()[0])
     assert saved["record_type"] == "candidate_observation"
     assert saved["schema_version"] == 1
@@ -1023,7 +1024,7 @@ def test_candidate_observation_retention_prunes_expired_daily_records(tmp_path):
     deleted = store.prune(candidate_observation_retention_days=30)
     assert deleted["candidate_observations_deleted"] == 1
     files = list((tmp_path / "data" / "candidate_observations").glob("*.jsonl"))
-    assert [path.name for path in files] == [f"{now:%Y-%m-%d}.jsonl"]
+    assert [path.name for path in files] == [f"{now:%Y-%m-%d-%H}.jsonl"]
     records = [json.loads(line) for path in files for line in path.read_text().splitlines()]
     assert len(records) == 1
     assert records[0]["fetched_at"] == now.isoformat()
@@ -1038,7 +1039,7 @@ def test_candidate_observation_uses_utc_date_for_daily_partition(tmp_path):
         "contract_type": "PERPETUAL", "row_count": 0, "symbols": [],
     })
     files = list((tmp_path / "data" / "candidate_observations").glob("*.jsonl"))
-    assert [path.name for path in files] == ["2026-12-06.jsonl"]
+    assert [path.name for path in files] == ["2026-12-06-22.jsonl"]
     saved = json.loads(files[0].read_text().splitlines()[0])
     assert saved["fetched_at"] == "2026-12-06T22:30:00+00:00"
 
@@ -1049,12 +1050,12 @@ def test_candidate_observation_storage_rejects_monthly_file(tmp_path):
     directory.mkdir(parents=True)
     (directory / "2026-12.jsonl").write_text("{}\n")
 
-    with pytest.raises(ValueError, match="only UTC daily YYYY-MM-DD.jsonl"):
+    with pytest.raises(ValueError, match="only UTC hourly YYYY-MM-DD-HH.jsonl"):
         store.record_candidate_observation({
             "fetched_at": datetime.now(timezone.utc),
             "contract_type": "PERPETUAL", "row_count": 0, "symbols": [],
         })
-    with pytest.raises(ValueError, match="only UTC daily YYYY-MM-DD.jsonl"):
+    with pytest.raises(ValueError, match="only UTC hourly YYYY-MM-DD-HH.jsonl"):
         store.prune(candidate_observation_retention_days=30)
 
 
@@ -1079,8 +1080,9 @@ def test_pre_send_rejection_journal_deduplicates_and_prunes(tmp_path):
         "rejected_at": now.isoformat(), "market_price": 100.0,
     }
     assert store.record_pre_send_rejection(base) is True
-    assert store.record_pre_send_rejection({**base, "rejected_at": (now + timedelta(seconds=1)).isoformat(), "market_price": 101.0}) is False
-    assert len(store.pre_send_rejections()) == 1
+    assert store.record_pre_send_rejection(base) is False
+    assert store.record_pre_send_rejection({**base, "rejected_at": (now + timedelta(seconds=1)).isoformat(), "market_price": 101.0}) is True
+    assert len(store.pre_send_rejections()) == 2
     assert not (tmp_path / "data" / "pre_send_rejections" / "raw_chat_id.jsonl").exists()
 
     old = {**base, "event_key": "ETH|SHORT A|2", "last_closed_1h_open_time_ms": 456,
@@ -1088,7 +1090,7 @@ def test_pre_send_rejection_journal_deduplicates_and_prunes(tmp_path):
     store.record_pre_send_rejection(old)
     deleted = store.prune(pre_send_rejections_retention_days=90)
     assert deleted["pre_send_rejections_deleted"] == 1
-    assert len(store.pre_send_rejections()) == 1
+    assert len(store.pre_send_rejections()) == 2
 
 
 def test_candidate_base_atomic_upgrade(tmp_path, monkeypatch):
@@ -1103,8 +1105,8 @@ def test_candidate_base_atomic_upgrade(tmp_path, monkeypatch):
     monkeypatch.setattr(store, '_rewrite_jsonl', fail)
     import pytest
     with pytest.raises(OSError):
-        store.record_candidate_observation(enriched, replace_base=True)
+        store.record_candidate_observation(enriched)
     assert json.loads(path.read_text())['diagnostics_phase'] == 'BASE'
     monkeypatch.setattr(store, '_rewrite_jsonl', original)
-    store.record_candidate_observation(enriched, replace_base=True)
+    store.record_candidate_observation(enriched)
     assert json.loads(path.read_text())['diagnostics_phase'] == 'POST_NOTIFICATION'
