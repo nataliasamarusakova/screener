@@ -297,6 +297,8 @@ jobs:
           SHADOW_ENTRY_EXECUTION_TYPE: ${{ vars.SHADOW_ENTRY_EXECUTION_TYPE || 'TAKER' }}
           SHADOW_EXIT_EXECUTION_TYPE: ${{ vars.SHADOW_EXIT_EXECUTION_TYPE || 'TAKER' }}
           SHADOW_NOTIONAL_USD: ${{ vars.SHADOW_NOTIONAL_USD || '1000' }}
+          SCREENER_LONG_A_ENTRY_QUALITY: ${{ vars.SCREENER_LONG_A_ENTRY_QUALITY || 'true' }}
+          BINANCE_FETCH_15M_CONTEXT: ${{ vars.BINANCE_FETCH_15M_CONTEXT || 'true' }}
           COINALYZE_TIMEOUT_MS: "45000"
           COINALYZE_PAGE_ATTEMPTS: "3"
           COINALYZE_RETRY_BACKOFF_SEC: "3"
@@ -371,7 +373,7 @@ jobs:
             fi
           }
           cp data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl "$state_backup/"
-          for journal in signal_evaluations signal_outcomes; do
+          for journal in signal_evaluations signal_outcomes analytics_conflicts; do
             mkdir -p "$state_backup/$journal"
             if [[ -d "data/$journal" ]]; then
               cp -a "data/$journal/." "$state_backup/$journal/"
@@ -413,12 +415,12 @@ jobs:
               mkdir -p data
               touch data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl
               # Reapply only this run's fresh state to the now-empty target.
-              python -m screener.merge_state --source "$state_backup" --target data
+              python -m screener.merge_state --source "$state_backup" --target data --isolate-analytics
               rm -f .clean_start_pending
               git add -A data .clean_start_pending
             else
               mkdir -p data
-              python -m screener.merge_state --source "$state_backup" --target data
+              python -m screener.merge_state --source "$state_backup" --target data --isolate-analytics
 
               # Prune only after merging remote branch state. Pruning the runner copy
               # before reset is insufficient: the append-only merge would restore
@@ -428,10 +430,11 @@ jobs:
           from screener.storage import Store
 
           Store(Path("data"), create_files=False).prune(
+              isolate_analytics=True,
               snapshot_retention_days=30,
               run_retention_days=90,
               notification_retention_days=180,
-              candidate_observation_retention_days=30,
+              candidate_observation_retention_days=90,
               universe_candles_retention_days=90,
               pre_send_rejections_retention_days=90,
           )
@@ -445,7 +448,7 @@ jobs:
               if [[ -f data/poll_state.json ]]; then
                 git add data/poll_state.json
               fi
-              for journal in signal_evaluations signal_outcomes; do
+              for journal in signal_evaluations signal_outcomes analytics_conflicts; do
                 if [[ -d "data/$journal" ]]; then
                   git add "data/$journal/"
                 fi
@@ -481,7 +484,7 @@ jobs:
             if [[ "$attempt" -lt 5 ]]; then
               echo "::warning::State push failed; refreshing branch and merging append-only records before retry"
               cp data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl "$state_backup/"
-              for journal in signal_evaluations signal_outcomes; do
+              for journal in signal_evaluations signal_outcomes analytics_conflicts; do
                 rm -rf "$state_backup/$journal"
                 mkdir -p "$state_backup/$journal"
                 if [[ -d "data/$journal" ]]; then
