@@ -1,0 +1,315 @@
+name: Coinalyze session check
+
+on:
+  workflow_dispatch:
+    inputs:
+      reference_expiry_utc:
+        description: 'Optional current real expiry for comparison (UTC, e.g. 2027-01-04T15:03:00Z)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+# Do not cancel or replace production Screener's pending jobs.
+concurrency:
+  group: coinalyze-session-check-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  diagnose:
+    # Only use the reviewed workflow on the repository's default branch.
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout reviewed Screener source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install pinned production dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Read-only session diagnostic (one table page)
+        shell: bash
+        env:
+          COINALYZE_URL: ${{ secrets.COINALYZE_URL }}
+          COINALYZE_P_SID: ${{ secrets.COINALYZE_P_SID }}
+          COINALYZE_CHAT_SID: ${{ secrets.COINALYZE_CHAT_SID }}
+          REFERENCE_EXPIRY_UTC: ${{ inputs.reference_expiry_utc }}
+          DEBUG: ''
+          PWDEBUG: '0'
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -eu
+          # Never enable shell xtrace, browser tracing, screenshots/HAR or artifacts.
+          xvfb-run -a python - 2>/dev/null <<'PY'
+          import contextlib
+          import datetime as dt
+          import email.utils
+          import io
+          import json
+          import logging
+          import math
+          import os
+          import re
+          from urllib.parse import urlparse, parse_qs
+
+          NAMES = ("p_sid", "chat_sid")
+          UTC = dt.timezone.utc
+
+          def valid_url(url):
+              u = urlparse(url)
+              q = parse_qs(u.query)
+              return (u.scheme == "https"
+                      and u.netloc.lower() in {"coinalyze.net", "www.coinalyze.net"}
+                      and q.get("contract_type", [""])[0].lower()
+                      in {"perpetual", "perpetuals", "perp"})
+
+          def in_scope(url):
+              u = urlparse(url)
+              h = (u.hostname or "").lower()
+              return u.scheme == "https" and (h == "coinalyze.net" or h.endswith(".coinalyze.net"))
+
+          def reference_time(raw):
+              if not raw:
+                  return None
+              if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", raw):
+                  raise ValueError("invalid_reference")
+              return dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+
+          def expiry_meta(expiry, reference, now):
+              if isinstance(expiry, bool) or not isinstance(expiry, (int, float)):
+                  return {"kind": "UNKNOWN", "utc": None, "reference_comparison": "UNKNOWN"}
+              if not math.isfinite(expiry):
+                  return {"kind": "UNKNOWN", "utc": None, "reference_comparison": "UNKNOWN"}
+              if expiry == -1:
+                  return {"kind": "SESSION_ONLY", "utc": None, "reference_comparison": "UNKNOWN"}
+              try:
+                  stamp = dt.datetime.fromtimestamp(expiry, UTC)
+              except (ValueError, OverflowError, OSError):
+                  return {"kind": "UNKNOWN", "utc": None, "reference_comparison": "UNKNOWN"}
+              relation = "NO_REFERENCE"
+              if reference is not None:
+                  diff = (stamp - reference).total_seconds()
+                  relation = "LATER" if diff > 1 else "EARLIER" if diff < -1 else "SAME_WITHIN_1S"
+              return {"kind": "EXPIRED" if stamp <= now else "PERSISTENT",
+                      "utc": stamp.isoformat(timespec="seconds").replace("+00:00", "Z"),
+                      "reference_comparison": relation}
+
+          def cookie_key(cookie):
+              # Exactly distinguish leading-dot domain cookie, host-only
+              # cookie, and path. Never expose the actual domain/path values.
+              return (cookie.get("name"), cookie.get("domain"), cookie.get("path"))
+
+          def monitored(cookies):
+              return [c for c in cookies if c.get("name") in NAMES]
+
+          def summarize_cookies(before, after, applicable, original, reference, now):
+              summaries = {}
+              for name in NAMES:
+                  old = {cookie_key(c): c for c in before if c.get("name") == name}
+                  new = {cookie_key(c): c for c in after if c.get("name") == name}
+                  active_keys = {cookie_key(c) for c in applicable if c.get("name") == name}
+                  # Values are compared only in memory. Report no raw values,
+                  # hashes, prefixes, lengths, domain/path strings or headers.
+                  scopes = []
+                  for key in sorted(old.keys() | new.keys(), key=str):
+                      previous, current = old.get(key), new.get(key)
+                      if current is None:
+                          change = "REMOVED"
+                      elif previous is None:
+                          change = "ADDED_SCOPE"
+                      elif previous.get("value") == current.get("value"):
+                          change = "SAME_VALUE"
+                      else:
+                          change = "VALUE_CHANGED"
+                      scopes.append({
+                          "scope": "DOMAIN" if str(key[1]).startswith(".") else "HOST_ONLY",
+                          "root_path": key[2] == "/",
+                          "scope_change": change,
+                          "applies_to_table": key in active_keys,
+                          "matches_original_secret": None if current is None else current.get("value") == original[name],
+                          "before_expiry": expiry_meta(previous.get("expires"), reference, now) if previous else None,
+                          "after_expiry": expiry_meta(current.get("expires"), reference, now) if current else None,
+                      })
+                  summaries[name] = {
+                      "before_scope_count": len(old),
+                      "after_scope_count": len(new),
+                      "applicable_scope_count": len(active_keys),
+                      "ambiguous_multiple_scopes": len(active_keys) > 1,
+                      "scopes": scopes,
+                  }
+              return summaries
+
+          def new_observation():
+              return {"counts": {n: {"set_cookie_count": 0, "expiry_attribute_count": 0,
+                                     "deletion_intent_count": 0} for n in NAMES},
+                      "monitored_response_count": 0, "header_read_errors": 0}
+
+          def observe_response(response, observation):
+              try:
+                  if not in_scope(response.url):
+                      return
+                  observation["monitored_response_count"] += 1
+                  headers = response.header_values("set-cookie")
+                  for value in headers:
+                      first, *attributes = value.split(";")
+                      name = first.split("=", 1)[0].strip()
+                      if name not in NAMES or "=" not in first:
+                          continue
+                      record = observation["counts"][name]
+                      record["set_cookie_count"] += 1
+                      attrs = {}
+                      for raw in attributes:
+                          k, sep, v = raw.strip().partition("=")
+                          if sep:
+                              attrs[k.lower()] = v.strip()
+                      if "expires" in attrs or "max-age" in attrs:
+                          record["expiry_attribute_count"] += 1
+                      # Max-Age takes precedence when valid.
+                      deletion = False
+                      maxage = attrs.get("max-age")
+                      if maxage is not None and re.fullmatch(r"[+-]?\d+", maxage):
+                          deletion = int(maxage) <= 0
+                      elif "expires" in attrs:
+                          try:
+                              expiration = email.utils.parsedate_to_datetime(attrs["expires"])
+                              if expiration is not None:
+                                  if expiration.tzinfo is None:
+                                      expiration = expiration.replace(tzinfo=UTC)
+                                  deletion = expiration <= dt.datetime.now(UTC)
+                          except (ValueError, TypeError, OverflowError):
+                              pass
+                      record["deletion_intent_count"] += int(deletion)
+              except Exception:
+                  observation["header_read_errors"] += 1
+
+          def flow_status(rows, contract_type):
+              counts = {}
+              for field, label in (("futures_imbalance_4h", "F"), ("spot_imbalance_4h", "S")):
+                  counts[label] = sum(type(getattr(r, field, None)) in (int, float)
+                                      and math.isfinite(getattr(r, field)) for r in rows)
+              return {"scope": "FIRST_PAGE_ONLY", "rows": len(rows),
+                      "F_values": counts["F"], "S_values": counts["S"],
+                      "contract_verified_perpetual": contract_type == "PERPETUAL",
+                      "both_flows_available": counts["F"] > 0 and counts["S"] > 0}
+
+          def emit(report):
+              # Only fixed schema, numbers, booleans and controlled labels.
+              message = json.dumps(report, ensure_ascii=True, sort_keys=True, indent=2)
+              print(message)
+              # GitHub summary contains the same safe metadata; no artifacts.
+              summary = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary:
+                  try:
+                      with open(summary, "a", encoding="utf-8") as out:
+                          out.write("## Coinalyze cookie diagnostic\n\n")
+                          out.write("<pre>" + message + "</pre>\n")
+                  except OSError:
+                      pass  # The same safe metadata is already in stdout.
+
+          def run_probe(url, original, reference):
+              # Import and execute only production parser/browser helpers;
+              # the scanner, Store, Binance and Telegram are not invoked.
+              from playwright.sync_api import sync_playwright
+              from screener.coinalyze import build_session_cookies, _apply_stealth
+              from screener.coinalyze import _page_content, parse_table, detect_contract_type
+
+              observation = new_observation()
+              result = {"table": {"status": "NOT_CHECKED"}, "reference_expiry_utc":
+                        reference.isoformat().replace("+00:00", "Z") if reference else None}
+              with sync_playwright() as pw:
+                  browser = pw.chromium.launch(headless=False, args=["--no-sandbox", "--disable-dev-shm-usage"])
+                  try:
+                      context = browser.new_context(locale="en-US", timezone_id="Europe/Berlin",
+                          viewport={"width": 1920, "height": 1080},
+                          screen={"width": 1920, "height": 1080}, device_scale_factor=1, color_scheme="light")
+                      _apply_stealth(context)
+                      context.add_cookies(build_session_cookies(original["p_sid"], original["chat_sid"]))
+                      before = monitored(context.cookies())
+                      context.on("response", lambda r: observe_response(r, observation))
+                      page = context.new_page()
+                      try:
+                          html = _page_content(page, url, 45000)
+                          if not in_scope(page.url):
+                              result["table"]["status"] = "OUT_OF_SCOPE_REDIRECT"
+                          else:
+                              rows, _, _, _ = parse_table(html)
+                              result["table"] = {"status": "PARSED",
+                                  **flow_status(rows, detect_contract_type(html, page.url))}
+                      except Exception:
+                          # The source exception can contain URLs, titles, HTML
+                          # or headers. Never include it in diagnostic output.
+                          result["table"]["status"] = "SOURCE_CHECK_FAILED"
+                      finally:
+                          try:
+                              page.wait_for_timeout(3000)
+                          except Exception:
+                              pass
+                      after = monitored(context.cookies())
+                      applicable = monitored(context.cookies([page.url if in_scope(page.url) else url]))
+                      result["cookies"] = summarize_cookies(before, after, applicable, original,
+                                                           reference, dt.datetime.now(UTC))
+                      for name in NAMES:
+                          n = observation["counts"][name]
+                          result["cookies"][name].update(n)
+                          result["cookies"][name]["server_set_cookie_seen"] = (
+                              True if n["set_cookie_count"] else
+                              None if observation["header_read_errors"] else False)
+                      result["response_observation"] = {
+                          "monitored_response_count": observation["monitored_response_count"],
+                          "header_read_errors": observation["header_read_errors"],
+                          "complete": observation["header_read_errors"] == 0}
+                      context.close()
+                  finally:
+                      browser.close()
+              good = (result["table"].get("status") == "PARSED"
+                      and result["table"].get("both_flows_available") is True
+                      and result["table"].get("contract_verified_perpetual") is True)
+              result["status"] = "TABLE_AND_FLOWS_OK" if good else "TABLE_OR_FLOWS_UNVERIFIED"
+              result["interpretation"] = "CLIENT_COOKIE_METADATA_NOT_PROOF_OF_SERVER_SESSION_TTL"
+              return result, 0 if good else 1
+
+          def main():
+              # Secrets exist only in process memory after this point. Remove
+              # them from inherited child-process environment before launch.
+              url = os.environ.pop("COINALYZE_URL", "")
+              original = {"p_sid": os.environ.pop("COINALYZE_P_SID", ""),
+                          "chat_sid": os.environ.pop("COINALYZE_CHAT_SID", "")}
+              raw_reference = os.environ.pop("REFERENCE_EXPIRY_UTC", "").strip()
+              # Suppress any library logs/exceptions which might include URLs
+              # or headers. Browser trace and screenshots remain disabled.
+              logging.disable(logging.CRITICAL)
+              try:
+                  reference = reference_time(raw_reference)
+              except Exception:
+                  emit({"status": "INVALID_REFERENCE_EXPIRY", "expected": "YYYY-MM-DDTHH:MM:SSZ"})
+                  return 1
+              try:
+                  if not all(original.values()) or not valid_url(url):
+                      emit({"status": "MISSING_OR_INVALID_COINALYZE_CONFIGURATION"})
+                      return 1
+                  with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                      result, code = run_probe(url, original, reference)
+                  emit(result)
+                  return code
+              except Exception:
+                  # Fail closed without exception text, traceback or secret.
+                  emit({"status": "DIAGNOSTIC_RUNTIME_ERROR"})
+                  return 1
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          PY
