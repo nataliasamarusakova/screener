@@ -1089,3 +1089,22 @@ def test_pre_send_rejection_journal_deduplicates_and_prunes(tmp_path):
     deleted = store.prune(pre_send_rejections_retention_days=90)
     assert deleted["pre_send_rejections_deleted"] == 1
     assert len(store.pre_send_rejections()) == 1
+
+
+def test_candidate_base_atomic_upgrade(tmp_path, monkeypatch):
+    import json
+    store = Store(tmp_path / 'data')
+    base = dict(fetched_at=datetime.now(timezone.utc), contract_type='PERPETUAL', row_count=0, symbols=[], diagnostics_phase='BASE')
+    path = store.record_candidate_observation(base)
+    enriched = dict(base, diagnostics_phase='POST_NOTIFICATION')
+    original = store._rewrite_jsonl
+    def fail(*args):
+        raise OSError('injected failure')
+    monkeypatch.setattr(store, '_rewrite_jsonl', fail)
+    import pytest
+    with pytest.raises(OSError):
+        store.record_candidate_observation(enriched, replace_base=True)
+    assert json.loads(path.read_text())['diagnostics_phase'] == 'BASE'
+    monkeypatch.setattr(store, '_rewrite_jsonl', original)
+    store.record_candidate_observation(enriched, replace_base=True)
+    assert json.loads(path.read_text())['diagnostics_phase'] == 'POST_NOTIFICATION'

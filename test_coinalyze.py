@@ -1463,7 +1463,9 @@ def test_binance_only_timeout_maintenance_checks_active_positions_and_records_pr
             self.init_kwargs = kwargs
         def fetch_candles(self, symbol, interval, limit):
             assert symbol == "BTCUSDT" and interval == "1h" and limit == 1000
-            return [Candle(1_700_000_000_000, 1_700_003_599_999, 100, 105, 99, 103, 1, 100, 10)]
+            import time
+            start = int(time.time() // 3600 - 1) * 3600000
+            return [Candle(start, start + 3599999, 100, 105, 99, 103, 1, 100, 10)]
 
     observed = {}
     def collect(results, rows, settings, store, alerts_allowed, dry_run, **kwargs):
@@ -1512,7 +1514,7 @@ def test_scan_timeout_runs_maintenance_and_never_advances_poll_state(tmp_path, m
 
     result = service_module.run_scan_once(settings, dry_run=False)
 
-    assert result["status"] == "COINALYZE_TIMEOUT_MAINTENANCE_OK"
+    assert result["status"] == "COINALYZE_TIMEOUT_MAINTENANCE_PARTIAL"
     assert result["poll_state_updated"] is False
     assert not (settings.data_dir / "poll_state.json").exists()
 
@@ -1570,6 +1572,7 @@ def test_timeout_maintenance_continues_after_one_symbol_fetch_error(monkeypatch,
     with caplog.at_level(logging.WARNING):
         result = service_module._maintain_active_positions_after_coinalyze_timeout(settings, FakeStore())
 
+    assert result["cancellations_checked"] == 0  # one failed request and one stale candle
     assert instances[0].requested == [("BTCUSDT", "1h", 1000), ("ETHUSDT_PERP.A", "1h", 1000)]
     assert "ETHUSDT_PERP.A" in observed["candles"]
     assert "BTCUSDT_PERP.A" not in observed["candles"]

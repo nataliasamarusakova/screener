@@ -1077,6 +1077,12 @@ def test_unchanged_coinalyze_poll_still_allows_fresh_1h_entry_processing(tmp_pat
         lambda _results, _rows, _settings, _store, allowed, _dry_run, **_kwargs: allowed_values.append(allowed) or [],
     )
 
+    original_build = service.build_dynamics
+    diagnostic_order = []
+    def checked_build(*args, **kwargs):
+        diagnostic_order.append(list(allowed_values))
+        return original_build(*args, **kwargs)
+    monkeypatch.setattr(service, "build_dynamics", checked_build)
     result = service.run_scan_once(settings, dry_run=False)
 
     assert result["no_new_coinalyze_data"] is True
@@ -1094,6 +1100,9 @@ def test_unchanged_coinalyze_poll_still_allows_fresh_1h_entry_processing(tmp_pat
     assert observation["independent_4h_snapshot_due"] is False
     assert observation["watch_symbol_count"] == len(observation["symbols"])
     assert observation["scenario_gate_summary"]
+    assert diagnostic_order == [[True]]
+    assert observation["diagnostics_phase"] == "POST_NOTIFICATION"
+    assert observation["diagnostics_collected_at"] >= observation["fetched_at"]
 
 
 def test_higher_low_reentry_uses_confirmation_candle_after_cancellation(monkeypatch):
@@ -2546,6 +2555,7 @@ def test_confirmed_signal_is_suppressed_when_current_market_price_crossed_invali
             return {
                 "best_bid": 98.8, "best_ask": 98.9,
                 "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
+                "event_time_ms": int(datetime.now(timezone.utc).timestamp()*1000),
                 "source": "BINANCE_USDM_BOOK_TICKER",
             }
 
@@ -3280,6 +3290,7 @@ def test_pre_send_guard_uses_fresh_binance_quote_for_live_extension():
             return {
                 "best_bid": 101.9, "best_ask": 102.0,
                 "fetched_at_utc": now.isoformat(),
+                "event_time_ms": int(now.timestamp()*1000),
             }
 
     settings = SimpleNamespace(
@@ -3846,3 +3857,62 @@ def test_collect_notifications_persists_guard_rejection_with_hmac_recipient_only
     assert records[0]["recipient_key"] != "123456789"
     serialized = (store.pre_send_rejections_dir / f"{datetime.now(timezone.utc):%Y-%m}.jsonl").read_text()
     assert "123456789" not in serialized
+
+@pytest.mark.parametrize(
+    "drift,delay,expected",
+    [(-0.01, 10, False), (0.0, 15, True), (0.4, 15, True), (0.1, 16, False)],
+)
+def test_long_a_new_quality_boundaries(drift, delay, expected):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from screener.metrics import analyze_universe
+    from screener.models import MarketRow, ScenarioResult
+    from screener.service import _pre_send_price_guard
+
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    close_ms = now_ms - 10 * 60_000
+    hour_open = close_ms - (close_ms % 3_600_000)
+    close_ms = hour_open + 3_599_999
+    quote_ms = close_ms + delay * 60_000
+    market = MarketRow(symbol="BTCUSDT", name="BTC", price=100.0)
+    rows, _ = analyze_universe([market], {"thresholds": {}})
+    last_close = 100.0 - drift * 0.5
+    result = ScenarioResult(
+        symbol="BTCUSDT", name="BTC", scenario="LONG A — Trend Continuation",
+        direction="LONG", checks=[], quality_flags=[], status="CONFIRMED_SIGNAL",
+        technical={
+            "pre_send_market_price": 100.0,
+            "pre_send_market_price_at_ms": quote_ms,
+            "trend_retest_long": {"level": 99.5, "atr14": 0.5, "retest_open_time_ms": hour_open},
+            "last_closed_1h": {"open_time_ms": hour_open, "close_time_ms": close_ms, "close": last_close},
+        },
+    )
+    settings = SimpleNamespace(
+        maker_fee_bps=2.0, taker_fee_bps=5.0,
+        shadow_entry_execution_type="TAKER", shadow_exit_execution_type="TAKER",
+        p1={"structure": {
+            "min_stop_distance_pct": 0.30, "max_round_trip_fee_r": 0.33,
+            "pre_send_min_extension_atr": 0.35,
+            "pre_send_max_extension_atr": 1.25,
+            "pre_send_min_drift_r": -0.5, "pre_send_max_drift_r": 0.4,
+            "pre_send_max_entry_delay_minutes": 45,
+            "long_a_entry_quality_enabled": True,
+            "pre_send_max_trigger_lag_bars": 1,
+        }},
+    )
+    result.technical["pre_send_market_price_at_ms"] = close_ms + delay * 60_000
+    accepted = _pre_send_price_guard(result, rows[0], settings, binance_client=None, fetched_at=None)
+    assert accepted is expected
+
+
+
+def test_cached_15m_context_requires_current_closed_candle(tmp_path):
+    from datetime import datetime, timezone, timedelta
+    from screener.storage import Store
+    from screener.service import _cached_15m_context
+    store = Store(tmp_path)
+    now = datetime(2026,12,27,12,5,tzinfo=timezone.utc)
+    close = int(now.timestamp()*1000)//900000*900000-1
+    store.record_candidate_observation(dict(fetched_at=now,contract_type='PERPETUAL',row_count=1,symbols=[dict(symbol='X',context_15m={'last_closed_close_time_ms':close},context_15m_collected_at=now.isoformat())]))
+    assert 'X' in _cached_15m_context(store,now,'PERPETUAL')
+    assert not _cached_15m_context(store,now+timedelta(minutes=15),'PERPETUAL')

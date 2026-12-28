@@ -688,7 +688,7 @@ def test_binance_book_ticker_validates_and_returns_best_bid_ask(monkeypatch):
     client = BinanceClient("https://fapi.binance.com", min_interval_sec=0)
     monkeypatch.setattr(client, "resolve_symbol", lambda _: "BTCUSDT")
     monkeypatch.setattr(client, "_get_json", lambda *_args, **_kwargs: {
-        "symbol": "BTCUSDT", "bidPrice": "100.0", "askPrice": "100.1",
+        "symbol": "BTCUSDT", "bidPrice": "100.0", "askPrice": "100.1", "time": 1760000000000,
     })
     quote = client.fetch_book_ticker("BTCUSDT")
     assert quote["best_bid"] == 100.0
@@ -797,3 +797,13 @@ def test_binance_candle_fetch_clears_previous_metadata_before_network_error(monk
     else:
         raise AssertionError("Network failure should propagate")
     assert ("BTCUSDT", "1h") not in client.last_candle_fetch_meta
+
+
+def test_book_ticker_requires_exchange_timestamp(monkeypatch):
+    import pytest
+    from screener.binance import BinanceDataError
+    client = BinanceClient('https://fapi.binance.com', min_interval_sec=0)
+    monkeypatch.setattr(client,'resolve_symbol',lambda _: 'BTCUSDT')
+    for value in (None, True, 0, -1, '123'):
+        monkeypatch.setattr(client,'_get_json',lambda *a, **k: {'symbol':'BTCUSDT','bidPrice':'100','askPrice':'101','time':value})
+        with pytest.raises(BinanceDataError): client.fetch_book_ticker('BTCUSDT')

@@ -70,7 +70,7 @@ def test_expensive_optional_binance_context_is_opt_in(tmp_path: Path, monkeypatc
     settings = load_settings(tmp_path)
 
     assert settings.binance_fetch_orderbook is False
-    assert settings.p1["scanner"]["fetch_15m_context"] is False
+    assert settings.p1["scanner"]["fetch_15m_context"] is True
 
     monkeypatch.setenv("BINANCE_FETCH_15M_CONTEXT", "true")
     settings = load_settings(tmp_path)

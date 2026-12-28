@@ -1024,6 +1024,7 @@ def test_sent_signal_uses_fresh_directional_binance_quote_as_entry_reference(mon
             return {
                 "symbol": symbol, "best_bid": 0.7658, "best_ask": 0.7662,
                 "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
+                "event_time_ms": int(datetime.now(timezone.utc).timestamp()*1000),
                 "source": "BINANCE_USDM_BOOK_TICKER",
             }
 
@@ -1065,6 +1066,7 @@ def test_later_recipient_revalidates_fresh_quote_after_original_snapshot_is_olde
             return {
                 "best_bid": 0.7658, "best_ask": 0.7662,
                 "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
+                "event_time_ms": int(datetime.now(timezone.utc).timestamp()*1000),
             }
 
     quote = FreshQuote()
