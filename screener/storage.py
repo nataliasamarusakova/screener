@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .models import MarketRow
+from .observation import reconcile
 
 log = logging.getLogger(__name__)
 
@@ -482,10 +483,10 @@ class Store:
                 pass
             raise
 
-    def binance_cooldown_remaining(self, *, now: datetime | None = None) -> float:
+    def binance_cooldown_remaining(self, *, now: datetime | None = None, spot: bool = False) -> float:
         """Return remaining persisted Binance Retry-After seconds, failing closed on corrupt state."""
         state = self._read_poll_state_strict()
-        raw = state.get("binance_cooldown_until")
+        raw = state.get("binance_spot_cooldown_until" if spot else "binance_cooldown_until")
         if not raw:
             return 0.0
         try:
@@ -500,7 +501,7 @@ class Store:
         return max(0.0, (until.astimezone(timezone.utc) - current.astimezone(timezone.utc)).total_seconds())
 
     def record_binance_cooldown(
-        self, retry_after_seconds: float, *, now: datetime | None = None
+        self, retry_after_seconds: float, *, now: datetime | None = None, spot: bool = False
     ) -> datetime | None:
         """Persist the server-mandated cooldown without overwriting poll hashes."""
         delay = float(retry_after_seconds)
@@ -511,7 +512,8 @@ class Store:
         if current.tzinfo is None:
             current = current.replace(tzinfo=timezone.utc)
         proposed = current.astimezone(timezone.utc) + timedelta(seconds=delay)
-        existing_raw = state.get("binance_cooldown_until")
+        key = "binance_spot_cooldown_until" if spot else "binance_cooldown_until"
+        existing_raw = state.get(key)
         if existing_raw:
             try:
                 existing = datetime.fromisoformat(str(existing_raw))
@@ -520,7 +522,7 @@ class Store:
                 proposed = max(proposed, existing.astimezone(timezone.utc))
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"Invalid binance_cooldown_until in {self.poll_state_path}: {existing_raw!r}") from exc
-        state["binance_cooldown_until"] = self._utc_iso(proposed)
+        state[key] = self._utc_iso(proposed)
         state.setdefault("schema_version", 1)
         state.setdefault("contracts", {})
         self._write_poll_state(state)
@@ -1051,6 +1053,8 @@ class Store:
             record["signal_telemetry"] = self._json_safe({
                 str(key): value for key, value in signal_telemetry.items() if value is not None
             })
+        if outcome_as_of_1h_open_time_ms is not None:
+            record["outcome_as_of_1h_open_time_ms"] = int(outcome_as_of_1h_open_time_ms)
         cache_was_current = (
             self._notification_cache is not None
             and self._notification_cache_signature == self._notification_file_signature()
@@ -1065,6 +1069,19 @@ class Store:
             self._notification_cache = None
             self._notification_cache_signature = None
 
+        try:
+            self._project_notification(record)
+        except (ValueError, TypeError, OverflowError, OSError):
+            log.exception("Notification persisted. Outcome projection deferred until journal recovery")
+
+    def _project_notification(self, record):
+        """Derive analytics from durable state without calling Telegram."""
+        normalized_state = record.get("event_state")
+        normalized_status = record.get("delivery_status")
+        entry_reference_1h_open_time_ms = record.get("entry_reference_1h_open_time_ms")
+        outcome_as_of_1h_open_time_ms = record.get("outcome_as_of_1h_open_time_ms")
+        related_event_keys = record.get("related_event_keys")
+        signal_telemetry = record.get("signal_telemetry")
         # A new ACTIVE notification is also the durable start marker for its
         # outcome stream. event_key contains the 1H confirmation anchor and is
         # shared across recipients, so multiple Telegram recipients still map
@@ -1257,7 +1274,7 @@ class Store:
     def pre_send_rejections(self) -> list[dict[str, Any]]:
         return self._read_monthly_jsonl(self.pre_send_rejections_dir)
 
-    def record_candidate_observation(self, record: dict[str, Any]) -> Path:
+    def record_candidate_observation(self, record: dict[str, Any], *, replace_base: bool = False) -> Path:
         """Persist one successful poll's 5-minute candidate/filters observation.
 
         This journal is deliberately separate from 4H strategy history: repeated
@@ -1288,6 +1305,18 @@ class Store:
         # Enforce the no-legacy rule on the write path as well as retention/merge.
         self._daily_files(self.candidate_observations_dir)
         path = self._daily_jsonl_path(self.candidate_observations_dir, stamp)
+        if path.exists():
+            records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            matches = [i for i, row in enumerate(records) if row.get("fetched_at") == normalized["fetched_at"] and row.get("contract_type") == normalized["contract_type"]]
+            if len(matches) > 1:
+                raise ValueError("Duplicate candidate observation identity")
+            if matches:
+                i = matches[0]
+                selected = reconcile(records[i], normalized)
+                if selected != records[i]:
+                    records[i] = selected
+                    self._rewrite_jsonl(path, records)
+                return path
         self._append_jsonl(path, normalized)
         return path
 
@@ -1484,6 +1513,7 @@ class Store:
         notification_retention_days: int = 180,
         signal_evaluation_retention_days: int = 180,
         signal_outcome_retention_days: int = 365,
+        isolate_analytics: bool = False,
         candidate_observation_retention_days: int = 30,
         universe_candles_retention_days: int = 90,
         pre_send_rejections_retention_days: int = 90,
@@ -1636,24 +1666,33 @@ class Store:
         ]
         self._notification_cache_signature = self._notification_file_signature()
 
-        deleted_evaluations = self._prune_monthly_records(
+        def prune_stream(method, directory, **kwargs):
+            try:
+                return method(directory, **kwargs)
+            except ValueError:
+                if not isolate_analytics:
+                    raise
+                log.exception("Invalid analytics journal in %s, leaving invalid file untouched", directory)
+                return 0
+
+        deleted_evaluations = prune_stream(self._prune_monthly_records,
             self.signal_evaluations_dir, timestamp_field="evaluated_at",
             cutoff=now - timedelta(days=max(1, signal_evaluation_retention_days)),
         )
-        deleted_outcomes = self._prune_monthly_records(
+        deleted_outcomes = prune_stream(self._prune_monthly_records,
             self.signal_outcomes_dir, timestamp_field="event_at",
             cutoff=now - timedelta(days=max(1, signal_outcome_retention_days)),
             preserve_signal_ids=active_signal_ids,
         )
-        deleted_candidate_observations = self._prune_daily_records(
+        deleted_candidate_observations = prune_stream(self._prune_daily_records,
             self.candidate_observations_dir, timestamp_field="fetched_at",
             cutoff=now - timedelta(days=max(1, candidate_observation_retention_days)),
         )
-        deleted_universe_candles = self._prune_monthly_records(
+        deleted_universe_candles = prune_stream(self._prune_monthly_records,
             self.universe_candles_1h_dir, timestamp_field="open_time_ms",
             cutoff=now - timedelta(days=max(1, universe_candles_retention_days)),
         )
-        deleted_pre_send_rejections = self._prune_monthly_records(
+        deleted_pre_send_rejections = prune_stream(self._prune_monthly_records,
             self.pre_send_rejections_dir, timestamp_field="rejected_at",
             cutoff=now - timedelta(days=max(1, pre_send_rejections_retention_days)),
         )
@@ -1662,6 +1701,15 @@ class Store:
         self._signal_outcomes_cache = None
         self._universe_candle_keys = None
         self._pre_send_rejection_keys = None
+
+        if isolate_analytics:
+            cutoff = now - timedelta(days=max(1, signal_outcome_retention_days))
+            try:
+                for record in self._notification_cache:
+                    if self._as_utc_datetime(record["sent_at"]) >= cutoff:
+                        self._project_notification(record)
+            except (ValueError, TypeError, OverflowError, OSError):
+                log.exception("Outcome recovery deferred. Notification history retained")
 
         return {
             "snapshots_deleted": deleted_snapshots,

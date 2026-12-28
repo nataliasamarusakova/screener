@@ -162,9 +162,15 @@ class BinanceClient:
 
         last_error: Exception | None = None
         for attempt in range(3):
+            deadline = getattr(self, "optional_deadline", None)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise BinanceDataError("Optional request budget exhausted")
             self._pace()
+            remaining = deadline - time.monotonic() if deadline is not None else self.timeout_sec
+            if remaining <= 0:
+                raise BinanceDataError("Optional request budget exhausted")
             try:
-                response = self.session.get(f"{self.base_url}{path}", params=params or {}, timeout=self.timeout_sec)
+                response = self.session.get(f"{self.base_url}{path}", params=params or {}, timeout=min(self.timeout_sec, remaining))
                 if response.status_code == 403:
                     self._waf_blocked = True
                     raise BinanceWAFBlockError(
@@ -189,7 +195,7 @@ class BinanceClient:
                     )
                 if response.status_code == 429:
                     delay = self._retry_after_seconds(response.headers, 2 ** attempt)
-                    if attempt == 2:
+                    if attempt == 2 or (deadline is not None and time.monotonic() + delay >= deadline):
                         self._rate_limited = True
                         self._rate_limit_retry_after = delay
                         raise BinanceRateLimitError(
@@ -501,7 +507,11 @@ class BinanceClient:
             raise BinanceDataError(f"Invalid Binance best bid/ask for {resolved}") from exc
         if not math.isfinite(bid) or not math.isfinite(ask) or bid <= 0 or ask <= bid:
             raise BinanceDataError(f"Invalid/crossed Binance best bid/ask for {resolved}: bid={bid}, ask={ask}")
+        event_ms = payload.get("time")
+        if type(event_ms) is not int or event_ms <= 0:
+            raise BinanceDataError(f"Invalid Binance quote event timestamp for {resolved}")
         return {
+            "event_time_ms": event_ms,
             "symbol": resolved,
             "best_bid": bid,
             "best_ask": ask,
@@ -627,11 +637,15 @@ class SpotMarketClient:
         self.session.trust_env = False
         self.session.headers.update({"Accept": "application/json", "User-Agent": f"Market-Screener/{__version__}"})
         self._last_request = 0.0
+        self.rate_limited = False
+        self.retry_after_seconds = 0.0
         self._lock = threading.Lock()
         self._exchange_info: list[dict[str, Any]] | None = None
         self._symbols_by_base_quote: dict[tuple[str, str], list[str]] | None = None
 
     def _get_json(self, path: str, params: dict[str, Any] | None = None) -> Any:
+        if self.rate_limited:
+            raise SpotDataError("Binance Spot blocked for remainder of scan")
         with self._lock:
             wait = self.min_interval_sec - (time.monotonic() - self._last_request)
             if wait > 0:
@@ -639,11 +653,17 @@ class SpotMarketClient:
             self._last_request = time.monotonic()
         last_error: Exception | None = None
         for attempt in range(3):
+            deadline = getattr(self, "optional_deadline", None)
+            remaining = deadline - time.monotonic() if deadline is not None else self.timeout_sec
+            if remaining <= 0:
+                raise SpotDataError("Optional request budget exhausted")
             try:
                 response = self.session.get(
-                    f"{self.base_url}{path}", params=params or {}, timeout=self.timeout_sec
+                    f"{self.base_url}{path}", params=params or {}, timeout=min(self.timeout_sec, remaining)
                 )
                 if response.status_code in {418, 429}:
+                    self.rate_limited = True
+                    self.retry_after_seconds = BinanceClient._retry_after_seconds(response.headers, 60.0)
                     raise SpotDataError(f"Binance Spot rate limit HTTP {response.status_code} for {path}")
                 if response.status_code == 400:
                     try:

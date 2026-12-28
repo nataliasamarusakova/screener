@@ -249,6 +249,9 @@ def format_alert(
         _esc(_trigger_description(result)),
         f"Trigger candle: <code>{_trigger_timestamp(result)}</code>",
     ])
+    guard = technical.get("pre_send_guard_metrics") or {}
+    if guard:
+        lines.append(f"Entry delay / Drift R: <code>{_number(guard.get('entry_delay_minutes'), 2)}</code> min / <code>{_number(guard.get('drift_r'), 3, signed=True)}</code> R")
     context = technical.get("context_4h") or {}
     ema20, ema50 = context.get("ema20"), context.get("ema50")
     if isinstance(ema20, (int, float)) and isinstance(ema50, (int, float)):

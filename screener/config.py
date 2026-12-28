@@ -78,6 +78,9 @@ DEFAULT_P1_CONFIG: dict[str, Any] = {
         "pre_send_min_drift_r": -0.50,
         "pre_send_max_drift_r": 0.40,
         "pre_send_max_entry_delay_minutes": 45.0,
+        "long_a_entry_quality_enabled": True,
+        "long_a_min_drift_r": 0.0,
+        "long_a_max_entry_delay_minutes": 15.0,
         "pre_send_max_hl_trigger_lag_bars": 1,
         "pre_send_max_retest_trigger_lag_bars": 3,
         "pre_send_max_trigger_lag_bars": 1,
@@ -94,10 +97,10 @@ DEFAULT_P1_CONFIG: dict[str, Any] = {
     "scanner": {
         # Five-minute diagnostics are telemetry only; P1 multi-snapshot rules
         # continue to consume the independent 4H snapshot journal.
-        "candidate_observation_retention_days": 30,
+        "candidate_observation_retention_days": 90,
         "max_chart_candidates": 100,
         "max_wait_bounce_chart_candidates": 5,
-        "fetch_15m_context": False,
+        "fetch_15m_context": True,
         "market_context_max_candidates": 20,
         "market_context_oi_limit": 500,
         "market_context_funding_limit": 200,
@@ -252,8 +255,9 @@ def load_settings(root: Path = ROOT) -> Settings:
     )
 
     settings.p1.setdefault("scanner", {})["fetch_15m_context"] = _bool_env(
-        "BINANCE_FETCH_15M_CONTEXT", False
+        "BINANCE_FETCH_15M_CONTEXT", True
     )
+    settings.p1["structure"]["long_a_entry_quality_enabled"] = _bool_env("SCREENER_LONG_A_ENTRY_QUALITY", True)
     if not settings.coinalyze_url:
         raise ValueError("Missing GitHub Secret COINALYZE_URL")
     if not settings.coinalyze_p_sid or not settings.coinalyze_chat_sid:

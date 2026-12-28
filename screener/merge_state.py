@@ -20,6 +20,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .observation import reconcile
+
 JSONL_FILES = ("snapshots.jsonl", "market_rows.jsonl", "notifications.jsonl")
 
 
@@ -216,19 +218,21 @@ def _merge_poll_state(remote_path: Path, local_path: Path) -> str:
             if new_at > old_at:
                 contracts[str(contract)] = dict(state)
     merged: dict[str, Any] = {"schema_version": 1, "contracts": contracts}
-    cooldowns = [
-        state["binance_cooldown_until"]
-        for state in (remote, local)
-        if state.get("binance_cooldown_until")
-    ]
-    if cooldowns:
-        latest = max(
-            cooldowns,
-            key=lambda raw: _record_time(
-                {"binance_cooldown_until": raw}, "binance_cooldown_until", "poll_state.json"
-            ),
-        )
-        merged["binance_cooldown_until"] = latest
+    for cooldown_key in ("binance_cooldown_until", "binance_spot_cooldown_until"):
+        cooldowns = [
+            state[cooldown_key]
+            for state in (remote, local)
+            if state.get(cooldown_key)
+        ]
+        if cooldowns:
+            latest = max(
+                cooldowns,
+                key=lambda raw: _record_time(
+                    {cooldown_key: raw}, cooldown_key, "poll_state.json"
+                ),
+            )
+            merged[cooldown_key] = latest
+
     return _canonical(merged) + "\n"
 
 
@@ -316,14 +320,14 @@ def _merge_monthly_append_only(
         result[month] = "".join(_canonical(item) + "\n" for item in records)
     return result
 
-def _merge_candidate_observations(source_dir: Path, target_dir: Path) -> dict[str, str]:
+def _merge_candidate_observations(source_dir: Path, target_dir: Path, *, day=None) -> dict[str, str]:
     """Merge candidate telemetry into UTC daily files; reject all non-daily journals."""
     filename_pattern = re.compile(r"^\d{4}-\d{2}-\d{2}\.jsonl$")
     records_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     for folder in (target_dir, source_dir):
         if not folder.exists():
             continue
-        for path in sorted(folder.iterdir()):
+        for path in ([folder / day] if day else sorted(folder.iterdir())):
             if not path.is_file() or path.suffix != ".jsonl":
                 continue
             if not filename_pattern.fullmatch(path.name):
@@ -340,7 +344,8 @@ def _merge_candidate_observations(source_dir: Path, target_dir: Path) -> dict[st
                     raise ValueError(f"Unexpected record type in candidate observation journal: {path}")
                 stamp = _record_time(record, "fetched_at", str(path))
                 contract = str(record.get("contract_type") or "").upper()
-                if not contract or not isinstance(record.get("symbols"), list):
+                if (not contract or not isinstance(record.get("symbols"), list)
+                        or any(not isinstance(row, dict) for row in record["symbols"])):
                     raise ValueError(f"Invalid candidate observation identity in {path}")
                 if path.name != f"{stamp:%Y-%m-%d}.jsonl":
                     raise ValueError(
@@ -349,9 +354,7 @@ def _merge_candidate_observations(source_dir: Path, target_dir: Path) -> dict[st
                     )
                 key = (contract, stamp.isoformat())
                 previous = records_by_key.get(key)
-                if previous is not None and _canonical(previous) != _canonical(record):
-                    raise ValueError(f"Conflicting candidate observations for identity={key!r}")
-                records_by_key.setdefault(key, record)
+                records_by_key[key] = reconcile(previous, record) if previous is not None else record
 
     grouped: dict[str, list[dict[str, Any]]] = {}
     for record in records_by_key.values():
@@ -398,7 +401,7 @@ def _merge_universe_candles_1h(source_dir: Path, target_dir: Path) -> dict[str, 
     return result
 
 
-def merge_state(source_dir: Path, target_dir: Path) -> None:
+def merge_state(source_dir: Path, target_dir: Path, *, isolate_analytics: bool = False) -> None:
     source_dir = Path(source_dir)
     target_dir = Path(target_dir)
     source_snapshots = _read_jsonl(source_dir / "snapshots.jsonl")
@@ -420,49 +423,75 @@ def merge_state(source_dir: Path, target_dir: Path) -> None:
         # Validate and prepare every state file before replacing any target.
         poll_state_content = _merge_poll_state(target_poll, source_poll)
 
-    # New analytic streams are independent append-only sets, not snapshot rows.
-    evaluation_months = _merge_monthly_append_only(
-        source_dir / "signal_evaluations", target_dir / "signal_evaluations",
-        record_type="evaluation",
-    )
-    outcome_months = _merge_monthly_append_only(
-        source_dir / "signal_outcomes", target_dir / "signal_outcomes",
-        record_type="outcome",
-    )
-    pre_send_rejection_months = _merge_monthly_append_only(
-        source_dir / "pre_send_rejections", target_dir / "pre_send_rejections",
-        record_type="pre_send_rejection",
-    )
-    candidate_observation_days = _merge_candidate_observations(
-        source_dir / "candidate_observations", target_dir / "candidate_observations",
-    )
-    universe_candle_months = _merge_universe_candles_1h(
-        source_dir / "universe_candles_1h", target_dir / "universe_candles_1h",
-    )
+    def write_core():
+        _write_atomic(target_dir / "snapshots.jsonl", "".join(_canonical(row) + "\n" for row in manifests))
+        _write_atomic(target_dir / "market_rows.jsonl", "".join(_canonical(row) + "\n" for row in market_rows))
+        _write_atomic(target_dir / "notifications.jsonl", "".join(_canonical(row) + "\n" for row in notifications))
+        if poll_state_content is not None:
+            _write_atomic(target_poll, poll_state_content)
 
-    _write_atomic(target_dir / "snapshots.jsonl", "".join(_canonical(row) + "\n" for row in manifests))
-    _write_atomic(target_dir / "market_rows.jsonl", "".join(_canonical(row) + "\n" for row in market_rows))
-    _write_atomic(target_dir / "notifications.jsonl", "".join(_canonical(row) + "\n" for row in notifications))
-    if poll_state_content is not None:
-        _write_atomic(target_poll, poll_state_content)
-    for month, content in evaluation_months.items():
-        _write_atomic(target_dir / "signal_evaluations" / month, content)
-    for month, content in outcome_months.items():
-        _write_atomic(target_dir / "signal_outcomes" / month, content)
-    for month, content in pre_send_rejection_months.items():
-        _write_atomic(target_dir / "pre_send_rejections" / month, content)
-    for day, content in candidate_observation_days.items():
-        _write_atomic(target_dir / "candidate_observations" / day, content)
-    for month, content in universe_candle_months.items():
-        _write_atomic(target_dir / "universe_candles_1h" / month, content)
+    streams = {
+        "signal_evaluations": lambda a,b: _merge_monthly_append_only(a,b,record_type="evaluation"),
+        "signal_outcomes": lambda a,b: _merge_monthly_append_only(a,b,record_type="outcome"),
+        "pre_send_rejections": lambda a,b: _merge_monthly_append_only(a,b,record_type="pre_send_rejection"),
+        "candidate_observations": _merge_candidate_observations,
+        "universe_candles_1h": _merge_universe_candles_1h,
+    }
+    prepared = {}
+    if isolate_analytics:
+        write_core()
+    def quarantine(name, paths, exc):
+        import base64
+        files = {str(f.relative_to(source_dir / name)): base64.b64encode(f.read_bytes()).decode("ascii")
+                 for f in paths if f.is_file()}
+        # Temporary runner paths and branch paths change across Git retries.
+        error = str(exc)
+        for root in (source_dir, target_dir):
+            error = error.replace(str(root / name) + os.sep, name + "/")
+        payload = _canonical({"stream": name, "error": error, "encoding": "base64", "files": files})
+        digest = hashlib.sha256(payload.encode()).hexdigest()
+        _write_atomic(target_dir / "analytics_conflicts" / (digest + ".json"), payload + "\n")
+        print(f"::warning::Analytics merge isolated: {name}: {exc}")
+
+    for name, merge in streams.items():
+        if isolate_analytics and name == "candidate_observations":
+            # Days have disjoint UTC identities. Bound memory and failure scope to one day.
+            for path in sorted((source_dir / name).glob("*.jsonl")):
+                if not path.is_file():
+                    continue
+                target = target_dir / name / path.name
+                try:
+                    files = merge(source_dir / name, target_dir / name, day=path.name)
+                except (ValueError, OverflowError) as exc:
+                    quarantine(name, [path], exc)
+                    continue
+                content = files.get(path.name)
+                if content is not None and (not target.exists() or target.read_bytes() != content.encode()):
+                    _write_atomic(target, content)
+            continue
+        try:
+            prepared[name] = merge(source_dir / name, target_dir / name)
+        except (ValueError, OverflowError, OSError) as exc:
+            if not isolate_analytics:
+                raise
+            quarantine(name, sorted((source_dir / name).rglob("*.jsonl")), exc)
+    if not isolate_analytics:
+        write_core()
+    for name, files in prepared.items():
+        for filename, content in files.items():
+            _write_atomic(target_dir / name / filename, content)
+    if isolate_analytics:
+        for path in (source_dir / "analytics_conflicts").glob("*.json"):
+            _write_atomic(target_dir / "analytics_conflicts" / path.name, path.read_text(encoding="utf-8"))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True, type=Path, help="Runner state captured before git reset")
     parser.add_argument("--target", required=True, type=Path, help="Latest branch data directory")
+    parser.add_argument("--isolate-analytics", action="store_true")
     args = parser.parse_args()
-    merge_state(args.source, args.target)
+    merge_state(args.source, args.target, isolate_analytics=args.isolate_analytics)
 
 
 if __name__ == "__main__":
