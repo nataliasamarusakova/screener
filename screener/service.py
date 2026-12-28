@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import statistics
+import uuid
 from copy import copy
 from time import monotonic
 from datetime import datetime, timezone, timedelta
@@ -17,14 +18,16 @@ from .binance import (
     BinanceDataError, SpotDataError, SpotMarketClient,
 )
 from .coinalyze import (
-    CoinalyzeTimeoutError, IncompleteUniverseError, ScrapeResult, fetch_table,
+    CoinalyzeError, CoinalyzeTimeoutError, IncompleteUniverseError, ScrapeResult, fetch_table,
 )
 from .config import Settings
 from .dynamics import build_dynamics
+from .observation import read_candidate_day
 from .metrics import EnrichedRow, analyze_universe
 from .models import Candle, ScenarioResult
 from .scenarios import evaluate_scenarios, _oi_growth_min
 from .storage import Store
+from .state_schema import ensure_state_schema
 from .structure import (
     atr,
     bearish_structure_break,
@@ -315,8 +318,8 @@ def _cached_15m_context(store, observed_at, contract_type):
     cache, latest = {}, {}
     observed_at = observed_at.astimezone(timezone.utc)
     for day in (observed_at, observed_at - timedelta(days=1)):
-        path = store.candidate_observations_dir / f"{day:%Y-%m-%d}.jsonl"
-        for record in store._read_jsonl(path):
+        for record in read_candidate_day(store.candidate_observations_dir, f"{day:%Y-%m-%d}",
+                                         earliest=observed_at-timedelta(minutes=30), latest=observed_at):
             fetched = timestamp(record.get("fetched_at"))
             rows = record.get("symbols")
             if (record.get("contract_type") != contract_type or not isinstance(rows, list)
@@ -1093,6 +1096,26 @@ def _record_shadow_exit_outcomes(
         "strategy_version": active.get("strategy_version"),
     }
 
+    quote_origin = str(active.get("entry_reference_type") or "").startswith("BINANCE_USDM_BEST_")
+    opened_at = active.get("signal_opened_at_ms")
+    unobserved_ms = (300000 - opened_at % 300000) if quote_origin and isinstance(opened_at,int) else None
+    gap_stop = (candle.open <= invalidation if is_long else candle.open >= invalidation)
+    common["data_quality"].update({
+        "initial_unobserved_ms": unobserved_ms,
+        "path_validation_status": "CENSORED_INITIAL_INTERVAL" if unobserved_ms else "MODEL_ONLY",
+        "gap_at_stop_open": gap_stop,
+        "execution_fill_verified": False,
+    })
+    def write_model(record):
+        for key in ("gross_r","net_r","gross_pnl_usd","net_pnl_usd"):
+            record["conditional_"+key] = record.get(key)
+        record["validation_net_r"] = None
+        record["eligible_for_profit_validation"] = False
+        if unobserved_ms:
+            for key in ("gross_r","net_r","gross_pnl_usd","net_pnl_usd"):
+                record[key] = None
+        return store.record_signal_outcome(record)
+
     def accounting(exit_legs: list[tuple[float, float]] | None) -> dict[str, Any]:
         return _shadow_fee_accounting(
             entry=entry, exit_legs=exit_legs, risk_abs=risk_abs,
@@ -1152,7 +1175,7 @@ def _record_shadow_exit_outcomes(
         previous = store.latest_signal_outcome(
             signal_id, outcome_event="SHADOW_EXIT_PROGRESS", exit_model_version=model,
         )
-        if previous and bool(previous.get("terminal")):
+        if previous and (bool(previous.get("terminal")) or int(previous.get("as_of_1h_open_time_ms") or 0) >= candle.open_time_ms):
             continue
         target = entry + target_r * risk_abs if is_long else entry - target_r * risk_abs
         target_hit = candle.high >= target if is_long else candle.low <= target
@@ -1163,13 +1186,13 @@ def _record_shadow_exit_outcomes(
             if resolution == "TARGET_FIRST":
                 status, terminal, exit_legs = "TARGET_HIT", True, [(1.0, target)]
             elif resolution == "STOP_FIRST":
-                status, terminal, exit_legs = "STOP_HIT", True, [(1.0, invalidation)]
+                status, terminal, exit_legs = "STOP_HIT", True, [(1.0, candle.open if gap_stop else invalidation)]
             else:
                 status, terminal, exit_legs = "AMBIGUOUS_SAME_1H_BAR", True, None
         elif target_hit:
             status, terminal, exit_legs = "TARGET_HIT", True, [(1.0, target)]
         elif wick_stop_hit:
-            status, terminal, exit_legs = "STOP_HIT", True, [(1.0, invalidation)]
+            status, terminal, exit_legs = "STOP_HIT", True, [(1.0, candle.open if gap_stop else invalidation)]
         else:
             status, terminal, exit_legs = "OPEN", False, []
         costs = accounting(exit_legs)
@@ -1178,7 +1201,7 @@ def _record_shadow_exit_outcomes(
             "data_quality": {
                 **common["data_quality"],
                 "stop_trigger_mode": "WICK_TOUCH",
-                "stop_fill_price_basis": "INVALIDATION_LEVEL",
+                "stop_fill_price_basis": "ADVERSE_OPEN_IF_GAPPED_ELSE_ASSUMED_LEVEL",
             },
             "exit_model_version": model,
             "target_r": target_r,
@@ -1190,7 +1213,7 @@ def _record_shadow_exit_outcomes(
             **extra,
             **costs,
         }
-        written += int(store.record_signal_outcome(record))
+        written += int(write_model(record))
 
     # Parallel CLOSE-stop models matching the alert's stated 1H-close invalidation rule.
     # A close-breach stop fills at the bar's close price (capturing overshoot > 1R).
@@ -1201,7 +1224,7 @@ def _record_shadow_exit_outcomes(
         previous = store.latest_signal_outcome(
             signal_id, outcome_event="SHADOW_EXIT_PROGRESS", exit_model_version=model,
         )
-        if previous and bool(previous.get("terminal")):
+        if previous and (bool(previous.get("terminal")) or int(previous.get("as_of_1h_open_time_ms") or 0) >= candle.open_time_ms):
             continue
         target = entry + target_r * risk_abs if is_long else entry - target_r * risk_abs
         target_hit = candle.high >= target if is_long else candle.low <= target
@@ -1231,13 +1254,13 @@ def _record_shadow_exit_outcomes(
             "same_bar_target_stop_conflict": bool(target_hit and close_stop_hit),
             **costs,
         }
-        written += int(store.record_signal_outcome(record))
+        written += int(write_model(record))
 
     partial_model = "PARTIAL_50_TP_1_5R_BE_V1"
     previous_partial = store.latest_signal_outcome(
         signal_id, outcome_event="SHADOW_EXIT_PROGRESS", exit_model_version=partial_model,
     )
-    if not (previous_partial and bool(previous_partial.get("terminal"))):
+    if not (previous_partial and (bool(previous_partial.get("terminal")) or int(previous_partial.get("as_of_1h_open_time_ms") or 0) >= candle.open_time_ms)):
         target_r = 1.5
         target = entry + target_r * risk_abs if is_long else entry - target_r * risk_abs
         target_hit = candle.high >= target if is_long else candle.low <= target
@@ -1260,7 +1283,7 @@ def _record_shadow_exit_outcomes(
                 extra_partial.update(probe_5m(target, invalidation, be_price=entry))
                 resolution = extra_partial.get("intrabar_5m_resolution")
                 if resolution == "STOP_FIRST":
-                    status, terminal, exit_legs = "STOP_HIT", True, [(1.0, invalidation)]
+                    status, terminal, exit_legs = "STOP_HIT", True, [(1.0, candle.open if gap_stop else invalidation)]
                 elif resolution == "BE_AFTER_TP":
                     status, terminal, exit_legs = "BREAKEVEN_STOP_HIT", True, [(0.5, target), (0.5, entry)]
                 elif resolution == "TP_NO_BE_RETRACE":
@@ -1272,7 +1295,7 @@ def _record_shadow_exit_outcomes(
                 else:
                     status, terminal, exit_legs = "AMBIGUOUS_INITIAL_STOP_AND_TARGET", True, None
             else:
-                status, terminal, exit_legs = "STOP_HIT", True, [(1.0, invalidation)]
+                status, terminal, exit_legs = "STOP_HIT", True, [(1.0, candle.open if gap_stop else invalidation)]
         elif target_hit and be_hit:
             extra_partial.update(probe_5m(target, invalidation, be_price=entry))
             resolution = extra_partial.get("intrabar_5m_resolution")
@@ -1304,7 +1327,7 @@ def _record_shadow_exit_outcomes(
             "data_quality": {
                 **common["data_quality"],
                 "stop_trigger_mode": "WICK_TOUCH",
-                "stop_fill_price_basis": "INVALIDATION_LEVEL",
+                "stop_fill_price_basis": "ADVERSE_OPEN_IF_GAPPED_ELSE_ASSUMED_LEVEL",
             },
             "exit_model_version": partial_model,
             "target_r": target_r,
@@ -1318,14 +1341,14 @@ def _record_shadow_exit_outcomes(
             **extra_partial,
             **costs,
         }
-        written += int(store.record_signal_outcome(record))
+        written += int(write_model(record))
 
     # Complete partial-exit model with a terminal TP2 = 3.0R for the remaining 50% leg.
     partial_v2_model = "PARTIAL_50_TP_1_5R_BE_TP_3R_V2"
     previous_v2 = store.latest_signal_outcome(
         signal_id, outcome_event="SHADOW_EXIT_PROGRESS", exit_model_version=partial_v2_model,
     )
-    if not (previous_v2 and bool(previous_v2.get("terminal"))):
+    if not (previous_v2 and (bool(previous_v2.get("terminal")) or int(previous_v2.get("as_of_1h_open_time_ms") or 0) >= candle.open_time_ms)):
         tp1_r, tp2_r = 1.5, 3.0
         tp1 = entry + tp1_r * risk_abs if is_long else entry - tp1_r * risk_abs
         tp2 = entry + tp2_r * risk_abs if is_long else entry - tp2_r * risk_abs
@@ -1360,7 +1383,7 @@ def _record_shadow_exit_outcomes(
                 extra_v2.update(probe_5m(tp1, invalidation, be_price=entry, target_2_price=tp2))
                 resolution = extra_v2.get("intrabar_5m_resolution")
                 if resolution == "STOP_FIRST":
-                    status, terminal, exit_legs = "STOP_HIT", True, [(1.0, invalidation)]
+                    status, terminal, exit_legs = "STOP_HIT", True, [(1.0, candle.open if gap_stop else invalidation)]
                 elif resolution == "BE_AFTER_TP":
                     status, terminal, exit_legs = "BREAKEVEN_STOP_HIT", True, [(0.5, tp1), (0.5, entry)]
                 elif resolution == "TARGET_2_FIRST":
@@ -1371,7 +1394,7 @@ def _record_shadow_exit_outcomes(
                 else:
                     status, terminal, exit_legs = "AMBIGUOUS_INITIAL_STOP_AND_TARGET", True, None
             else:
-                status, terminal, exit_legs = "STOP_HIT", True, [(1.0, invalidation)]
+                status, terminal, exit_legs = "STOP_HIT", True, [(1.0, candle.open if gap_stop else invalidation)]
         elif tp1_hit and be_hit:
             extra_v2.update(probe_5m(tp1, invalidation, be_price=entry, target_2_price=tp2))
             resolution = extra_v2.get("intrabar_5m_resolution")
@@ -1400,7 +1423,7 @@ def _record_shadow_exit_outcomes(
             "data_quality": {
                 **common["data_quality"],
                 "stop_trigger_mode": "WICK_TOUCH",
-                "stop_fill_price_basis": "INVALIDATION_LEVEL",
+                "stop_fill_price_basis": "ADVERSE_OPEN_IF_GAPPED_ELSE_ASSUMED_LEVEL",
             },
             "exit_model_version": partial_v2_model,
             "target_r": tp1_r,
@@ -1416,7 +1439,7 @@ def _record_shadow_exit_outcomes(
             **extra_v2,
             **costs,
         }
-        written += int(store.record_signal_outcome(record))
+        written += int(write_model(record))
 
     return written
 
@@ -1442,7 +1465,8 @@ def _record_signal_progress(
             continue
         seen_signals.add(signal_id)
         symbol = str(active.get("pair") or "").upper()
-        candles = sorted(candles_by_symbol.get(symbol, []), key=lambda item: item.open_time_ms)
+        cutoff=active.get("progress_terminal_as_of_1h_open_time_ms")
+        candles = sorted((c for c in candles_by_symbol.get(symbol, []) if type(cutoff) is not int or c.open_time_ms<=cutoff),key=lambda item:item.open_time_ms)
         if not candles:
             continue
         try:
@@ -1721,12 +1745,12 @@ def _record_signal_progress(
                     "pre_signal_1h_bars_excluded": bool(signal_opened_at_ms),
                     "measurement_start_at_ms": measurement_start_ms,
                     "entry_reference_is_executable_fill": False,
+                    "path_validation_status":"CENSORED_INITIAL_INTERVAL" if str(active.get("entry_reference_type") or "").startswith("BINANCE_USDM_BEST_") else "MODEL_ONLY",
+                    "initial_unobserved_ms":300000-signal_opened_at_ms%300000 if str(active.get("entry_reference_type") or "").startswith("BINANCE_USDM_BEST_") else None,
+                    "eligible_for_profit_validation":False,
                 },
                 "strategy_version": active.get("strategy_version"),
             }
-            if store.record_signal_outcome(record):
-                written += 1
-            previous_mfe, previous_mae = mfe_pct, mae_pct
             _record_shadow_exit_outcomes(
                 store, signal_id=signal_id, active=active, candle=candle,
                 entry=entry, invalidation=level, direction=direction,
@@ -1739,12 +1763,16 @@ def _record_signal_progress(
                 probe_bars_override=partial_hour_bars if is_partial_hour else None,
                 probe_expected_open_times=partial_expected_open_times if is_partial_hour else None,
             )
+            if store.record_signal_outcome(record):
+                written += 1
+            previous_mfe, previous_mae = mfe_pct, mae_pct
     return written
 
 def _preliminary_candidate_symbols(
     enriched: list[EnrichedRow], stats: Any, settings: Settings, store: Store,
     *, contract_type: str | None = None, as_of: datetime | None = None,
     current_observations: dict[str, dict[str, Any]] | None = None,
+    selection_diagnostics: dict[str, Any] | None = None,
 ) -> set[str]:
     symbols: set[str] = set()
     # Continue monitoring 1H invalidation for every previously delivered active
@@ -1796,7 +1824,16 @@ def _preliminary_candidate_symbols(
         qualifying = [
             result for result in draft
             if not result.quality_flags
-            and result.status in chart_wait_statuses
+            and (result.status in chart_wait_statuses or (
+                _scenario_code(result.scenario) == "LONG A"
+                and bool(settings.p1.get("structure", {}).get("long_retest_require_bullish_4h", False))
+                and bool(result.checks)
+                and all(check.passed is True or (
+                    check.name == "4H EMA20/EMA50 bullish context" and check.passed is None
+                ) for check in result.checks)
+                and any(check.name == "4H EMA20/EMA50 bullish context" and check.passed is None
+                        for check in result.checks)
+            ))
             and (
                 result.status != "WAITING_FOR_HISTORY_OR_HIGHER_LOW"
                 or result.technical.get("spot_sequence_ok") is True
@@ -1834,7 +1871,7 @@ def _preliminary_candidate_symbols(
         room = max(0, max_candidates - len(active_present))
         selected = set(sorted(
             remaining,
-            key=lambda symbol: candidate_priority.get(symbol, (0.0, 0.0)),
+            key=lambda symbol: (candidate_priority.get(symbol, (0.0, 0.0)),symbol),
             reverse=True,
         )[:room])
         symbols = active_present | selected
@@ -1851,7 +1888,82 @@ def _preliminary_candidate_symbols(
             if symbol not in symbols
         ][:wait_bounce_slots]
         symbols.update(wait_symbols)
+    if selection_diagnostics is not None:
+        for symbol in active_symbols | set(candidate_priority) | set(wait_bounce_priority):
+            selection_diagnostics[symbol] = {
+                "status": "CHART_SELECTED" if symbol in symbols else "CHART_CAP_EXCLUDED",
+                "active": symbol in active_symbols,
+                "liquidity_priority": candidate_priority.get(symbol) or wait_bounce_priority.get(symbol),
+                "max_chart_candidates": max_candidates,
+                "max_wait_bounce_chart_candidates":max_wait_bounce,
+            }
     return symbols
+
+
+def _flow_source_diagnostics(scrape: ScrapeResult) -> dict[str, Any]:
+    """Distinguish source-column/cell failures without recording raw HTML or secrets."""
+    fields = ("futures_imbalance_4h", "spot_imbalance_4h")
+    rows = scrape.rows
+    counts = {field: sum(isinstance(getattr(row, field), (int, float))
+                         and math.isfinite(getattr(row, field)) for row in rows)
+              for field in fields}
+    reasons = {}
+    for field in fields:
+        reasons[field] = {}
+        for row in rows:
+            reason = row.raw.get("flow_cells", {}).get(field)
+            if reason not in {"AVAILABLE", "MISSING_COLUMN", "MISSING_CELL",
+                              "EMPTY_OR_NA", "UNPARSEABLE", "OUT_OF_RANGE"}:
+                reason = "AVAILABLE" if getattr(row, field) is not None else "UNKNOWN"
+            reasons[field][reason] = reasons[field].get(reason, 0) + 1
+    # Header labels only; never raw HTML, cookie values, URLs or browser storage.
+    import re
+    headers = [re.sub(r"[^a-zA-Z0-9 %/_.()+&-]", " ", str(h))[:100]
+               for h in scrape.headers_found[:100]]
+    return {"contract_type": scrape.contract_type, "rows": len(rows),
+            "flow_counts": counts, "flow_cell_status_counts": reasons,
+            "headers": headers,
+            "missing_flow_columns": [field for field in fields if field in scrape.missing_required_columns],
+            "degraded": not rows or any(count == 0 for count in counts.values())}
+
+
+def _fetch_with_flow_recovery(settings: Settings) -> tuple[ScrapeResult, dict[str, Any]]:
+    kwargs = dict(
+        url=settings.coinalyze_url, p_sid=settings.coinalyze_p_sid,
+        chat_sid=settings.coinalyze_chat_sid, max_pages=settings.coinalyze_max_pages,
+        headless=settings.coinalyze_headless, timeout_ms=settings.coinalyze_timeout_ms,
+        page_attempts=getattr(settings, "coinalyze_page_attempts", 3),
+        retry_backoff_sec=getattr(settings, "coinalyze_retry_backoff_sec", 3.0),
+    )
+    scrape = fetch_table(**kwargs)
+    first = _flow_source_diagnostics(scrape)
+    health = {"status": "OK", "attempts": [first]}
+    if not first["degraded"]:
+        return scrape, health
+    health["status"] = "DEGRADED_FLOW"
+    log.warning("Coinalyze systemic F/S outage, performing one bounded full-table reload: %s", first)
+    try:
+        # A fresh browser/context, complete pagination, never stitch rows or
+        # metrics from the first and second scrapes. Bound per-page retry time.
+        retry = fetch_table(**{**kwargs, "timeout_ms": min(kwargs["timeout_ms"], 15000),
+                              "page_attempts": 1})
+    except CoinalyzeError as exc:
+        # Preserve the first complete universe's valid non-flow measurements.
+        # Only class name: an exception string can contain URLs/session details.
+        health["retry_error_type"] = type(exc).__name__
+        return scrape, health
+    second = _flow_source_diagnostics(retry)
+    health["attempts"].append(second)
+    if retry.contract_type != scrape.contract_type:
+        health["retry_error_type"] = "CONTRACT_TYPE_CHANGED"
+        return scrape, health
+    if not second["degraded"]:
+        health["status"] = "RECOVERED_FLOW"
+        log.warning("Coinalyze F/S source recovered on full-table reload: %s", second)
+        return retry, health
+    # A complete retry can remain degraded. Prefer the newer complete sample,
+    # retaining both diagnostics to investigate without inventing F/S.
+    return retry, health
 
 
 def _can_send_alerts(scrape: ScrapeResult, settings: Settings) -> tuple[bool, str]:
@@ -2005,7 +2117,8 @@ def _confirmation_time(result: ScenarioResult) -> int | None:
         value = (technical.get("higher_low") or {}).get("confirmation_close_time_ms")
         if isinstance(value, int) and not isinstance(value, bool) and value > 0:
             return value
-    return _confirmation_anchor(result)
+    anchor = _confirmation_anchor(result)
+    return anchor + 3_599_999 if isinstance(anchor,int) else None
 
 
 def _latest_opposite_candidate(candidates: list[tuple[ScenarioResult, EnrichedRow, tuple[str, str, str, float]]]):
@@ -2136,177 +2249,223 @@ def _pre_send_price_guard(
     binance_client: BinanceClient | None,
     fetched_at: datetime | None,
 ) -> bool:
-    """Refresh the executable quote and fail closed on stale/late/extended entries."""
+    """Evaluate every independently measurable gate against one quote.
+
+    A real scan supplies a Binance client and source observation timestamp.
+    A no-client/no-source call is deterministic offline evaluation only.
+    All failed/unknown gates survive as diagnostic evidence; no fallback quote
+    is accepted in a live scan.
+    """
     technical = result.technical or {}
     result.technical = dict(technical)
-
-    def reject(reason: str, **metrics: Any) -> bool:
-        record = {
-            "rejected_at": datetime.now(timezone.utc).isoformat(),
-            "symbol": result.symbol,
-            "scenario": result.scenario,
-            "scenario_code": _scenario_code(result.scenario),
-            "direction": result.direction.upper(),
-            "reason": reason,
-            "price_source": price_source,
-            "market_price": float(current_price) if isinstance(current_price, (int, float)) and not isinstance(current_price, bool) and math.isfinite(float(current_price)) else None,
-            "market_price_at_ms": price_observed_at_ms,
-            **metrics,
-        }
-        result.technical.pop("pre_send_guard_metrics", None)
-        result.technical["pre_send_guard_rejection"] = record
-        guard_log.warning("PRE_SEND_GUARD_REJECTED %s", json.dumps(record, ensure_ascii=False, sort_keys=True))
-        return False
-
-    current_price = technical.get("pre_send_market_price", row.market.price)
-    price_source = str(technical.get("pre_send_market_price_source") or "COINALYZE_SCRAPE_SNAPSHOT")
-    cached_time = technical.get("pre_send_market_price_at_ms")
-    price_observed_at_ms = int(cached_time) if isinstance(cached_time, int) and not isinstance(cached_time, bool) else (
-        int(fetched_at.timestamp() * 1000) if fetched_at is not None else None
-    )
-    snapshot_already_opened = isinstance(technical.get("signal_opened_at_ms"), int)
-    quote: dict[str, Any] | None = None
-
+    attempt_at = datetime.now(timezone.utc)
+    attempt_ms = int(attempt_at.timestamp() * 1000)
+    checks = []
+    metrics = {}
+    def check(name, passed, reason, **evidence):
+        checks.append({"name": name, "status": "PASS" if passed is True else "FAIL" if passed is False else "UNKNOWN",
+                       "reason": reason, **evidence})
+    def positive(value):
+        return type(value) in (int, float) and math.isfinite(value) and value > 0
+    structure_cfg = (getattr(settings, "p1", None) or {}).get("structure", {})
+    direction = result.direction.upper()
+    sign = 1 if direction == "LONG" else -1
+    execution_type = str(getattr(settings, "shadow_entry_execution_type", "TAKER")).upper()
+    current_price = None
+    price_observed_at_ms = None
+    bid = ask = exit_quote = None
+    quote = None
+    price_source = "UNAVAILABLE"
+    pair = str(technical.get("binance_symbol") or "").upper()
     if binance_client is not None:
-        pair = str(technical.get("binance_symbol") or "").upper()
         if not pair:
-            return reject("BINANCE_SYMBOL_MISSING")
-        try:
-            quote = binance_client.fetch_book_ticker(pair)
-            execution_type = str(getattr(settings, "shadow_entry_execution_type", "TAKER")).upper()
-            if execution_type not in {"MAKER", "TAKER"}:
-                return reject("UNSUPPORTED_ENTRY_EXECUTION_TYPE", execution_type=execution_type)
-            use_ask = (
-                (result.direction.upper() == "LONG" and execution_type == "TAKER")
-                or (result.direction.upper() == "SHORT" and execution_type == "MAKER")
-            )
-            current_price = quote.get("best_ask") if use_ask else quote.get("best_bid")
-            price_source = "BINANCE_BEST_ASK" if use_ask else "BINANCE_BEST_BID"
-            event_ms = quote.get("event_time_ms")
-            if type(event_ms) is not int or event_ms <= 0:
-                return reject("BINANCE_QUOTE_TIMESTAMP_INVALID")
-            price_observed_at_ms = event_ms
-            now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-            if price_observed_at_ms > now_ms + 5_000 or now_ms - price_observed_at_ms > 30_000:
-                return reject("STALE_BINANCE_QUOTE")
-        except BinanceScanAbortError:
-            raise
-        except Exception as exc:
-            log.warning("Suppressing %s %s: fresh Binance quote unavailable: %s", result.symbol, result.scenario, exc)
-            return reject("FRESH_BINANCE_QUOTE_UNAVAILABLE", error_type=type(exc).__name__)
-
-    if (
-        not isinstance(current_price, (int, float)) or isinstance(current_price, bool)
-        or not math.isfinite(float(current_price)) or float(current_price) <= 0
-    ):
-        return reject("CURRENT_MARKET_PRICE_INVALID")
-    current_price = float(current_price)
-    invalidation = scenario_invalidation(result.direction, result.scenario, result.technical).get("level")
-    if not isinstance(invalidation, (int, float)) or isinstance(invalidation, bool) or not math.isfinite(float(invalidation)) or float(invalidation) <= 0:
-        return reject("INVALIDATION_LEVEL_UNAVAILABLE")
-    invalidation = float(invalidation)
-    crossed = current_price <= invalidation if result.direction.upper() == "LONG" else current_price >= invalidation
-    if crossed:
-        return reject("INVALIDATION_ALREADY_CROSSED", invalidation_level=invalidation)
-
-    # The structural extension must use the exact scenario level and its own
-    # ATR. SHORT E has no atr14 in its trigger payload, so helper fallback uses
-    # the already-fetched closed 1H candles; missing data is never treated as 0.
+            check("live_quote", False, "BINANCE_SYMBOL_MISSING")
+        elif execution_type not in {"MAKER", "TAKER"}:
+            check("live_quote", False, "UNSUPPORTED_ENTRY_EXECUTION_TYPE", execution_type=execution_type)
+        else:
+            try:
+                quote = binance_client.fetch_book_ticker(pair)
+                bid, ask = quote.get("best_bid"), quote.get("best_ask")
+                use_ask = (direction == "LONG" and execution_type == "TAKER") or (direction == "SHORT" and execution_type == "MAKER")
+                price_source = "BINANCE_BEST_ASK" if use_ask else "BINANCE_BEST_BID"
+                current_price = ask if use_ask else bid
+                exit_quote = bid if direction == "LONG" else ask
+                time_ms = quote.get("event_time_ms")
+                if type(time_ms) is int and time_ms > 0:
+                    price_observed_at_ms = time_ms
+                valid_book = positive(bid) and positive(ask) and ask > bid
+                check("live_quote", valid_book, "INVALID_OR_CROSSED_BOOK",
+                      best_bid=bid, best_ask=ask)
+                now_ms = int(datetime.now(timezone.utc).timestamp()*1000)
+                check("quote_timestamp", (None if price_observed_at_ms is None else
+                                           -5000 <= now_ms-price_observed_at_ms <= 30000),
+                      "BINANCE_QUOTE_TIMESTAMP_INVALID" if price_observed_at_ms is None else "STALE_BINANCE_QUOTE",
+                      quote_event_ms=price_observed_at_ms)
+            except BinanceScanAbortError:
+                raise
+            except Exception as exc:
+                log.warning("Suppressing %s %s: fresh Binance quote unavailable (%s)", result.symbol, result.scenario, type(exc).__name__)
+                check("live_quote", None, "FRESH_BINANCE_QUOTE_UNAVAILABLE", error_type=type(exc).__name__)
+    elif fetched_at is not None:
+        check("live_quote", None, "FRESH_BINANCE_QUOTE_UNAVAILABLE")
+    else:
+        # Pure offline calculation path used for mathematical boundary tests,
+        # never a substitute for a live scan's source and book ticker.
+        current_price = technical.get("pre_send_market_price", row.market.price)
+        cached_time = technical.get("pre_send_market_price_at_ms")
+        price_observed_at_ms = cached_time if type(cached_time) is int else None
+        price_source = str(technical.get("pre_send_market_price_source") or "OFFLINE_REFERENCE")
+    if fetched_at is not None:
+        source_ms = technical.get("coinalyze_sample_started_at_ms")
+        if type(source_ms) is not int:
+            source_ms = int(fetched_at.timestamp()*1000)
+        reference_ms = price_observed_at_ms if price_observed_at_ms is not None else attempt_ms
+        age = (reference_ms-source_ms)/1000.0
+        max_age = float(structure_cfg.get("max_source_observation_age_seconds", 300.0))
+        metrics["source_observation_age_seconds"] = age
+        check("source_observation_freshness", -5 <= age <= max_age, "STALE_COINALYZE_OBSERVATION",
+              source_sample_started_at_ms=source_ms, age_seconds=age, max_age_seconds=max_age)
+    check("entry_price", positive(current_price), "CURRENT_MARKET_PRICE_INVALID")
+    invalidation = scenario_invalidation(direction, result.scenario, result.technical).get("level")
+    check("invalidation_level", positive(invalidation), "INVALIDATION_LEVEL_UNAVAILABLE", invalidation_level=invalidation)
+    if positive(current_price) and positive(invalidation):
+        crossed = current_price <= invalidation if direction == "LONG" else current_price >= invalidation
+        check("entry_side_invalidation", not crossed, "INVALIDATION_ALREADY_CROSSED", invalidation_level=invalidation)
+        risk_distance = abs(float(current_price)-float(invalidation))
+        if positive(exit_quote):
+            exit_crossed = exit_quote <= invalidation if direction == "LONG" else exit_quote >= invalidation
+            check("exit_side_invalidation", not exit_crossed, "EXECUTABLE_EXIT_QUOTE_INVALIDATION_CROSSED",
+                  executable_exit_quote=exit_quote, invalidation_level=invalidation)
+    else:
+        risk_distance = None
     structure_level = _structure_level_for_entry(result)
     structure_atr = _structure_atr14(result)
-    if structure_level is None or structure_atr is None:
-        return reject("STRUCTURE_ATR_OR_LEVEL_UNAVAILABLE", structure_level=structure_level, structure_atr14=structure_atr)
-    direction_sign = 1.0 if result.direction.upper() == "LONG" else -1.0
-    live_extension_atr = direction_sign * (current_price - structure_level) / structure_atr
-    structure_cfg = (getattr(settings, "p1", None) or {}).get("structure", {})
+    structure_ok = positive(structure_level) and positive(structure_atr)
+    check("structure", structure_ok, "STRUCTURE_ATR_OR_LEVEL_UNAVAILABLE",
+          structure_level=structure_level, structure_atr14=structure_atr)
+    live_extension_atr = sign*(current_price-structure_level)/structure_atr if structure_ok and positive(current_price) else None
     min_extension = float(structure_cfg.get("pre_send_min_extension_atr", 0.35))
     max_extension = float(structure_cfg.get("pre_send_max_extension_atr", 1.25))
-    if (
-        not math.isfinite(live_extension_atr)
-        or live_extension_atr < min_extension - 1e-9
-        or live_extension_atr > max_extension + 1e-9
-    ):
-        return reject(
-            "LIVE_EXTENSION_ATR_OUT_OF_RANGE", live_extension_atr=live_extension_atr,
-            min_extension_atr=min_extension, max_extension_atr=max_extension,
-            structure_level=structure_level, atr14=structure_atr,
-        )
-
+    check("live_extension_atr", None if live_extension_atr is None else
+          math.isfinite(live_extension_atr) and min_extension-1e-9 <= live_extension_atr <= max_extension+1e-9,
+          "LIVE_EXTENSION_ATR_OUT_OF_RANGE", live_extension_atr=live_extension_atr,
+          min_extension_atr=min_extension,max_extension_atr=max_extension,
+          structure_level=structure_level,atr14=structure_atr)
     last = result.technical.get("last_closed_1h") or {}
     last_close = last.get("close")
     close_time_ms = last.get("close_time_ms")
-    if not isinstance(last_close, (int, float)) or isinstance(last_close, bool) or not math.isfinite(float(last_close)) or float(last_close) <= 0:
-        return reject("LAST_CLOSED_1H_CLOSE_UNAVAILABLE")
-    if not isinstance(close_time_ms, int) or isinstance(close_time_ms, bool):
-        return reject("LAST_CLOSED_1H_TIMESTAMP_UNAVAILABLE")
-    risk_distance = abs(current_price - invalidation)
-    if risk_distance <= 0:
-        return reject("INVALIDATION_RISK_DISTANCE_ZERO")
-    drift_r = direction_sign * (current_price - float(last_close)) / risk_distance
+    check("last_closed_price", positive(last_close), "LAST_CLOSED_1H_CLOSE_UNAVAILABLE")
+    check("last_closed_timestamp", type(close_time_ms) is int, "LAST_CLOSED_1H_TIMESTAMP_UNAVAILABLE")
+    drift_r = sign*(current_price-last_close)/risk_distance if positive(current_price) and positive(last_close) and positive(risk_distance) else None
     min_drift = float(structure_cfg.get("pre_send_min_drift_r", -0.50))
     max_drift = float(structure_cfg.get("pre_send_max_drift_r", 0.40))
     long_a_quality = _scenario_code(result.scenario) == "LONG A" and structure_cfg.get("long_a_entry_quality_enabled", False)
     if long_a_quality:
         min_drift = float(structure_cfg.get("long_a_min_drift_r", 0.0))
-    if not math.isfinite(drift_r) or drift_r < min_drift - 1e-9 or drift_r > max_drift + 1e-9:
-        reason = "DRIFT_TOO_NEGATIVE" if drift_r < min_drift else "DRIFT_TOO_POSITIVE"
-        return reject(reason, drift_r=drift_r, min_drift_r=min_drift, max_drift_r=max_drift)
-
-    if price_observed_at_ms is None:
-        return reject("ENTRY_DELAY_TIMESTAMP_UNAVAILABLE")
-    entry_delay_minutes = (price_observed_at_ms - close_time_ms) / 60_000.0
-    max_delay = float(structure_cfg.get("pre_send_max_entry_delay_minutes", 45.0))
-    if long_a_quality:
-        max_delay = float(structure_cfg.get("long_a_max_entry_delay_minutes", 15.0))
-    if entry_delay_minutes < -0.5 or entry_delay_minutes > max_delay:
-        return reject("ENTRY_DELAY_OUT_OF_RANGE", entry_delay_minutes=entry_delay_minutes, max_entry_delay_minutes=max_delay)
-
+    drift_reason = "DRIFT_UNAVAILABLE" if drift_r is None else "DRIFT_TOO_NEGATIVE" if drift_r < min_drift else "DRIFT_TOO_POSITIVE"
+    check("drift_r", None if drift_r is None else math.isfinite(drift_r) and min_drift-1e-9 <= drift_r <= max_drift+1e-9,
+          drift_reason,drift_r=drift_r,min_drift_r=min_drift,max_drift_r=max_drift)
+    entry_delay_minutes = (price_observed_at_ms-close_time_ms)/60000.0 if type(price_observed_at_ms) is int and type(close_time_ms) is int else None
+    max_delay = float(structure_cfg.get("long_a_max_entry_delay_minutes",15.0) if long_a_quality
+                      else structure_cfg.get("pre_send_max_entry_delay_minutes",45.0))
+    check("last_closed_bar_to_quote", None if entry_delay_minutes is None else -0.5 <= entry_delay_minutes <= max_delay,
+          "ENTRY_DELAY_TIMESTAMP_UNAVAILABLE" if entry_delay_minutes is None else "ENTRY_DELAY_OUT_OF_RANGE",
+          entry_delay_minutes=entry_delay_minutes,max_entry_delay_minutes=max_delay)
     trigger_lag = _trigger_to_entry_lag_bars(result)
     scenario_code = _scenario_code(result.scenario)
     fallback_lag = int(structure_cfg.get("pre_send_max_trigger_lag_bars", 1))
-    if scenario_code in {"LONG B", "LONG D"}:
-        max_lag = int(structure_cfg.get("pre_send_max_hl_trigger_lag_bars", fallback_lag))
-    elif scenario_code in {"LONG A", "SHORT A", "SHORT B", "SHORT C"}:
-        max_lag = int(structure_cfg.get("pre_send_max_retest_trigger_lag_bars", fallback_lag))
+    if scenario_code in {"LONG B","LONG D"}:
+        max_lag = int(structure_cfg.get("pre_send_max_hl_trigger_lag_bars",fallback_lag))
+    elif scenario_code in {"LONG A","SHORT A","SHORT B","SHORT C"}:
+        max_lag = int(structure_cfg.get("pre_send_max_retest_trigger_lag_bars",fallback_lag))
     else:
         max_lag = fallback_lag
-    if trigger_lag is None or trigger_lag > max_lag:
-        return reject("TRIGGER_LAG_OUT_OF_RANGE", trigger_to_entry_lag_bars=trigger_lag, max_trigger_lag_bars=max_lag)
+    check("trigger_lag", None if trigger_lag is None else trigger_lag <= max_lag,
+          "TRIGGER_LAG_OUT_OF_RANGE",trigger_to_entry_lag_bars=trigger_lag,max_trigger_lag_bars=max_lag)
+    stop_ok, risk_pct, fee_r = _stop_distance_ok(result, settings, entry_price=current_price) if positive(current_price) else (False,None,None)
+    check("stop_distance_and_fees", stop_ok if risk_pct is not None else None,
+          "STOP_DISTANCE_OR_FEE_DRAG_VIOLATION",invalidation_distance_pct=risk_pct,
+          round_trip_fee_r=fee_r,min_stop_distance_pct=float(structure_cfg.get("min_stop_distance_pct",0.0)))
+    spread_bps = (ask-bid)/((ask+bid)/2)*10000 if positive(bid) and positive(ask) and ask>=bid else None
+    # A same-market immediate entry/exit would pay the quoted spread once
+    # when taker, plus assumed fees. This is a risk-budget diagnostic/gate,
+    # not an extra spread subtraction from already executable bid/ask fills.
+    spread_r = (ask-bid)/risk_distance if positive(risk_distance) and positive(bid) and positive(ask) else None
+    combined_cost_r = fee_r + spread_r if fee_r is not None and spread_r is not None else None
+    cost_cap = max(0.0,float(structure_cfg.get("max_round_trip_fee_r",0.0)))
+    if quote is not None and cost_cap > 0:
+        check("round_trip_cost_r", None if combined_cost_r is None else combined_cost_r <= cost_cap+1e-9,
+              "ROUND_TRIP_COST_R_OUT_OF_RANGE",round_trip_cost_r=combined_cost_r,
+              quoted_spread_r=spread_r,round_trip_fee_r=fee_r,max_round_trip_cost_r=cost_cap)
+    confirmation_ms = _confirmation_time(result)
+    trigger_delay = (price_observed_at_ms-confirmation_ms)/60000.0 if type(confirmation_ms) is int and type(price_observed_at_ms) is int and price_observed_at_ms>=confirmation_ms else None
+    metrics.update(live_extension_atr=live_extension_atr,drift_r=drift_r,entry_delay_minutes=entry_delay_minutes,
+                   trigger_confirmation_close_ms=confirmation_ms,trigger_close_to_quote_minutes=trigger_delay,
+                   trigger_to_entry_lag_bars=trigger_lag,invalidation_distance_pct=risk_pct,
+                   round_trip_fee_r=fee_r,quoted_spread_r=spread_r,round_trip_cost_r=combined_cost_r,
+                   stop_distance_atr=risk_distance/structure_atr if positive(risk_distance) and structure_ok else None,
+                   entry_momentum_valid=None if drift_r is None or entry_delay_minutes is None else
+                     min_drift-1e-9<=drift_r<=max_drift+1e-9 and -0.5<=entry_delay_minutes<=max_delay,
+                   entry_momentum_research_15m=None if drift_r is None or entry_delay_minutes is None else
+                     0<=drift_r<=0.40 and 0<=entry_delay_minutes<=15)
+    failures = [item for item in checks if item["status"]!="PASS"]
+    primary = failures[0] if failures else {}
+    market = row.market.to_dict()
+    market.pop("raw",None)
+    decision = {"decision_id":uuid.uuid4().hex,"attempted_at":attempt_at.isoformat(),
+                "decision_status":"REJECT" if failures else "PASS",
+                "symbol":result.symbol,"scenario":result.scenario,"scenario_code":scenario_code,"direction":direction,
+                "strategy_version":__version__,"config_hash":hashlib.sha256(json.dumps(getattr(settings,"p1",{}),sort_keys=True,default=str).encode()).hexdigest(),
+                "source_poll_at":fetched_at.isoformat() if fetched_at is not None else None,
+                "source_market":technical.get("source_row_at_decision") or market,
+                "evaluated_market":market,"source_poll_hash":technical.get("source_poll_hash"),
+                "flow_rank_certainty":row.flow_rank_certainty,
+                "scenario_checks":[{"name":c.name,"passed":c.passed,"actual":c.actual,"rule":c.rule} for c in result.checks],
+                "quality_flags":list(result.quality_flags),"binance_symbol":pair,
+                "quote_event_ms":price_observed_at_ms,"best_bid":bid,"best_ask":ask,"executable_exit_quote":exit_quote,
+                "price_source":price_source,"market_price":current_price,"spread_bps":spread_bps,
+                "structure_level":structure_level,"structure_atr14":structure_atr,
+                "invalidation_level":invalidation,"last_closed_1h":last,
+                "guard_checks":checks,"guard_metrics":metrics}
+    result.technical["pre_send_decision"]=Store._json_safe(decision)
+    if failures:
+        # Preserve the primary reason used by existing lifecycle/research
+        # consumers, and every independently evaluated guard in this attempt.
+        evidence={k:v for k,v in primary.items() if k not in {"name","status","reason"}}
+        record={**decision,"rejected_at":attempt_at.isoformat(),"reason":primary["reason"],
+                "market_price_at_ms":price_observed_at_ms,**evidence}
+        result.technical.pop("pre_send_guard_metrics",None)
+        result.technical["pre_send_guard_rejection"]=Store._json_safe(record)
+        guard_log.warning("PRE_SEND_GUARD_REJECTED %s",json.dumps(Store._json_safe(record),ensure_ascii=False,sort_keys=True))
+        return False
 
-    stop_ok, risk_pct, fee_r = _stop_distance_ok(result, settings, entry_price=current_price)
-    if not stop_ok:
-        return reject(
-            "STOP_DISTANCE_OR_FEE_DRAG_VIOLATION",
-            invalidation_distance_pct=risk_pct,
-            round_trip_fee_r=fee_r,
-            min_stop_distance_pct=float(structure_cfg.get("min_stop_distance_pct", 0.0)),
-        )
-
-    # Preserve the immutable first-recipient entry snapshot; later recipients
-    # are checked against a fresh quote but cannot rewrite original telemetry.
-    result.technical["pre_send_delivery_market_price"] = current_price
-    result.technical["pre_send_delivery_market_price_at_ms"] = price_observed_at_ms
+    # Fresh per-recipient check does not rewrite first accepted entry snapshot.
+    snapshot_already_opened = isinstance(technical.get("signal_opened_at_ms"),int)
+    result.technical["pre_send_delivery_market_price"]=float(current_price)
+    result.technical["pre_send_delivery_market_price_at_ms"]=price_observed_at_ms
     if not snapshot_already_opened:
-        result.technical["pre_send_market_price"] = current_price
-        result.technical["pre_send_market_price_source"] = price_source
-        result.technical["pre_send_market_price_at_ms"] = price_observed_at_ms
-    if not snapshot_already_opened and quote is not None:
-        bid, ask = quote.get("best_bid"), quote.get("best_ask")
-        if isinstance(bid, (int, float)) and isinstance(ask, (int, float)) and bid > 0 and ask >= bid:
-            result.technical["pre_send_spread_bps"] = (ask - bid) / ((ask + bid) / 2.0) * 10_000.0
-    result.technical.pop("pre_send_guard_rejection", None)
-    result.technical["pre_send_guard_metrics"] = {
-        "live_extension_atr": live_extension_atr,
-        "drift_r": drift_r,
-        "entry_delay_minutes": entry_delay_minutes,
-        "trigger_to_entry_lag_bars": trigger_lag,
-        "invalidation_distance_pct": risk_pct,
-        "round_trip_fee_r": fee_r,
-        "stop_distance_atr": risk_distance / structure_atr,
-        "entry_momentum_valid": min_drift - 1e-9 <= drift_r <= max_drift + 1e-9 and -0.5 <= entry_delay_minutes <= max_delay,
-        "entry_momentum_research_15m": 0 <= drift_r <= 0.40 and 0 <= entry_delay_minutes <= 15,
-    }
+        result.technical["pre_send_market_price"]=float(current_price)
+        result.technical["pre_send_market_price_source"]=price_source
+        result.technical["pre_send_market_price_at_ms"]=price_observed_at_ms
+        result.technical["pre_send_spread_bps"]=spread_bps
+    result.technical.pop("pre_send_guard_rejection",None)
+    result.technical["pre_send_guard_metrics"]=metrics
     return True
+
+
+def _persist_decision_attempt(store, result, event_key, recipient_key, contract_type, *, reversal):
+    decision=(result.technical or {}).get("pre_send_decision")
+    if not isinstance(decision,dict):
+        result.technical["decision_evidence_status"]="MISSING"
+        return
+    try:
+        stored=store.record_decision_attempt({**decision,"event_key":event_key,
+                    "recipient_key":recipient_key,"contract_type":str(contract_type).upper(),"is_reversal":reversal})
+        result.technical["decision_evidence_status"]="PERSISTED" if stored else "DUPLICATE"
+    except Exception:
+        result.technical["decision_evidence_status"]="MISSING"
+        log.exception("Decision audit write unavailable; notification lifecycle continues")
+
 
 def _has_required_confirmation(result: ScenarioResult, row: EnrichedRow) -> bool:
     """Fail closed: P1 checks, a specific chart trigger and an invalidation level are mandatory."""
@@ -2494,13 +2653,24 @@ def _signal_open_telemetry(
         telemetry["extension_atr_at_sent"] = extension_distance / float(structure_atr)
     anchor_field = structure_key[1] if structure_key else None
     structure_anchor_ms = structure.get(anchor_field) if anchor_field else None
-    sent_reference = fetched_at or datetime.now(timezone.utc)
-    if sent_reference.tzinfo is None:
-        sent_reference = sent_reference.replace(tzinfo=timezone.utc)
-    sent_ms = int(sent_reference.astimezone(timezone.utc).timestamp() * 1000)
-    if isinstance(structure_anchor_ms, int) and structure_anchor_ms > 0:
-        telemetry["structure_age_minutes_at_sent"] = max(0.0, (sent_ms - structure_anchor_ms) / 60_000.0)
-        telemetry["structure_age_anchor"] = anchor_field
+    confirm_ms = _confirmation_time(result)
+    quote_ms=technical.get("pre_send_market_price_at_ms")
+    sent_ms=technical.get("send_attempt_at_ms")
+    if type(confirm_ms) is int:
+        telemetry["structure_confirmation_close_ms"]=confirm_ms
+        if type(quote_ms) is int and quote_ms>=confirm_ms:
+            telemetry["structure_age_minutes_at_quote"]=(quote_ms-confirm_ms)/60000.0
+        if type(sent_ms) is int and sent_ms>=confirm_ms:
+            telemetry["structure_age_minutes_at_sent"]=(sent_ms-confirm_ms)/60000.0
+        telemetry["structure_age_anchor"]="confirmation_close"
+    if type(structure_anchor_ms) is int:
+        telemetry["structure_identity_anchor_ms"]=structure_anchor_ms
+    telemetry["send_attempt_at_ms"]=sent_ms
+    decision=technical.get("pre_send_decision") or {}
+    telemetry["decision_id"]=decision.get("decision_id")
+    telemetry["decision_evidence_status"]=technical.get("decision_evidence_status","MISSING")
+    telemetry["source_poll_hash"]=decision.get("source_poll_hash")
+    telemetry["source_poll_at"]=decision.get("source_poll_at")
 
     # Signed movement from the last closed 1H close to the executable pre-send
     # quote, normalized by the current invalidation distance. Positive means
@@ -2625,8 +2795,6 @@ def _persisted_signal_entry_metadata(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def _notification_group(result: ScenarioResult) -> str:
-    # Compatible with the old v1.0.9 group key so existing notification history
-    # remains active after deploying the lifecycle change.
     return f"{result.symbol}|{result.scenario}"
 
 
@@ -2829,170 +2997,180 @@ def _collect_notifications(
                 opposite_new.append(candidate)
         if not opposite_new:
             continue
-        new_result, new_row, new_identity = _latest_opposite_candidate(opposite_new)
-        new_group, new_event_key, new_fingerprint, new_level = new_identity
-        new_direction = new_result.direction.upper()
-        old_actives = [
-            item for item in pair_actives
-            if str(item["direction"]).upper() != new_direction
-        ]
-        old_codes = sorted({_scenario_code(_event_group_parts(str(item.get("event_group") or ""))[1]) for item in old_actives})
-        old_direction = old_actives[0]["direction"]
-        reversal_key = f"REVERSAL|{symbol}|{old_direction}|{new_direction}|{new_event_key}"
-        reversal_failure_key = f"FAILED|{reversal_key}"
-        if store.notification_exists(
-            reversal_failure_key, recipient_key=recipient_key, contract_type=contract_type
-        ):
-            continue
-        if store.notification_exists(reversal_key, recipient_key=recipient_key, contract_type=contract_type):
-            marker_group = f"REVERSAL|{symbol}|{old_direction}|{new_direction}"
-            marker = store.latest_notification_state(
-                marker_group, recipient_key=recipient_key, contract_type=contract_type
-            ) or {}
-            related_event_keys = set(marker.get("related_event_keys") or [])
-            marker_sent_at = str(marker.get("sent_at") or "")
-            for old in old_actives:
-                if related_event_keys:
-                    if str(old.get("event_key") or "") not in related_event_keys:
+        # If the newest structurally confirmed opposite setup fails its
+        # executable-quote guard, test the next independent eligible setup.
+        # Stop after any delivery attempt or already-durable reversal marker.
+        for candidate in sorted(opposite_new,key=lambda item:(_confirmation_time(item[0]) or 0,item[2][1]),reverse=True):
+            new_result, new_row, new_identity = candidate
+            new_group, new_event_key, new_fingerprint, new_level = new_identity
+            new_direction = new_result.direction.upper()
+            old_actives = [
+                item for item in pair_actives
+                if str(item["direction"]).upper() != new_direction
+            ]
+            old_codes = sorted({_scenario_code(_event_group_parts(str(item.get("event_group") or ""))[1]) for item in old_actives})
+            old_direction = old_actives[0]["direction"]
+            reversal_key = f"REVERSAL|{symbol}|{old_direction}|{new_direction}|{new_event_key}"
+            reversal_failure_key = f"FAILED|{reversal_key}"
+            if store.notification_exists(
+                reversal_failure_key, recipient_key=recipient_key, contract_type=contract_type
+            ):
+                break
+            if store.notification_exists(reversal_key, recipient_key=recipient_key, contract_type=contract_type):
+                marker_group = f"REVERSAL|{symbol}|{old_direction}|{new_direction}"
+                marker = store.latest_notification_state(
+                    marker_group, recipient_key=recipient_key, contract_type=contract_type
+                ) or {}
+                related_event_keys = set(marker.get("related_event_keys") or [])
+                marker_sent_at = str(marker.get("sent_at") or "")
+                for old in old_actives:
+                    if related_event_keys:
+                        if str(old.get("event_key") or "") not in related_event_keys:
+                            continue
+                    elif marker_sent_at and str(old.get("sent_at") or "") > marker_sent_at:
                         continue
-                elif marker_sent_at and str(old.get("sent_at") or "") > marker_sent_at:
-                    continue
-                old_group = str(old.get("event_group") or "")
-                latest_old = store.latest_notification_state(
-                    old_group, recipient_key=recipient_key, contract_type=contract_type
-                ) or old
-                if str(latest_old["event_state"]).upper() == "ACTIVE":
+                    old_group = str(old.get("event_group") or "")
+                    latest_old = store.latest_notification_state(
+                        old_group, recipient_key=recipient_key, contract_type=contract_type
+                    ) or old
+                    if str(latest_old["event_state"]).upper() == "ACTIVE":
+                        store.record_notification(
+                            f"{reversal_key}|RECOVER_OLD_STATE|{old_group}",
+                            latest_old.get("telegram_message_id"),
+                            recipient_key=recipient_key, event_group=old_group,
+                            fingerprint=str(latest_old["fingerprint"]),
+                            event_state="REVERSED",
+                            direction=str(latest_old["direction"]),
+                            invalidation_level=float(latest_old["invalidation_level"]),
+                            pair=str(latest_old.get("pair") or symbol),
+                            scenario_code=_scenario_code(_event_group_parts(old_group)[1]),
+                            contract_type=contract_type,
+                            delivery_status=str(latest_old["delivery_status"]),
+                            related_event_keys=[str(latest_old.get("event_key") or "")],
+                            outcome_as_of_1h_open_time_ms=(
+                                marker.get("entry_reference_1h_open_time_ms")
+                                if isinstance(marker.get("entry_reference_1h_open_time_ms"), int) else None
+                            ),
+                            **_persisted_signal_entry_metadata(latest_old),
+                        )
+                    reversed_groups.add((old_group, recipient_key))
+                latest_new = store.latest_notification_state(
+                    new_group, recipient_key=recipient_key, contract_type=contract_type
+                )
+                # A missing row or an older lifecycle from a previous setup is a
+                # partial-write recovery case. Never resurrect a state at/after marker.
+                if _reversal_new_state_needs_recovery(latest_new, new_event_key, marker_sent_at):
+                    marker_status = str((marker or {}).get("delivery_status") or "UNKNOWN").upper()
+                    if marker_status not in {"SENT", "UNKNOWN"}:
+                        marker_status = "UNKNOWN"
                     store.record_notification(
-                        f"{reversal_key}|RECOVER_OLD_STATE|{old_group}",
-                        latest_old.get("telegram_message_id"),
-                        recipient_key=recipient_key, event_group=old_group,
-                        fingerprint=str(latest_old["fingerprint"]),
-                        event_state="REVERSED",
-                        direction=str(latest_old["direction"]),
-                        invalidation_level=float(latest_old["invalidation_level"]),
-                        pair=str(latest_old.get("pair") or symbol),
-                        scenario_code=_scenario_code(_event_group_parts(old_group)[1]),
-                        contract_type=contract_type,
-                        delivery_status=str(latest_old["delivery_status"]),
-                        related_event_keys=[str(latest_old.get("event_key") or "")],
-                        outcome_as_of_1h_open_time_ms=(
-                            marker.get("entry_reference_1h_open_time_ms")
-                            if isinstance(marker.get("entry_reference_1h_open_time_ms"), int) else None
-                        ),
-                        **_persisted_signal_entry_metadata(latest_old),
+                        new_event_key, (marker or {}).get("telegram_message_id"),
+                        recipient_key=recipient_key, event_group=new_group,
+                        fingerprint=new_fingerprint, event_state="ACTIVE", direction=new_direction,
+                        invalidation_level=new_level,
+                        pair=str((new_result.technical or {}).get("binance_symbol") or symbol),
+                        scenario_code=_scenario_code(new_result.scenario), contract_type=contract_type,
+                        delivery_status=marker_status,
+                        entry_reference=(marker or {}).get("entry_reference"),
+                        entry_reference_time_ms=(marker or {}).get("entry_reference_time_ms"),
+                        entry_reference_1h_open_time_ms=(marker or {}).get("entry_reference_1h_open_time_ms"),
+                        entry_reference_type=(marker or {}).get("entry_reference_type"),
+                        strategy_version=(marker or {}).get("strategy_version"),
+                        **_persisted_signal_entry_metadata(marker or {}),
                     )
-                reversed_groups.add((old_group, recipient_key))
-            latest_new = store.latest_notification_state(
-                new_group, recipient_key=recipient_key, contract_type=contract_type
+                break
+            if len(old_codes) > 1:
+                old_scenario_label = ", ".join(old_codes)
+            else:
+                old_scenario_label = old_codes[0] if old_codes else "предыдущий сценарий"
+            pair = str((new_result.technical or {}).get("binance_symbol") or old_actives[0].get("pair") or symbol)
+            guard_passed = _pre_send_price_guard(
+                new_result, new_row, settings,
+                binance_client=binance_client, fetched_at=fetched_at,
             )
-            # A missing row or an older lifecycle from a previous setup is a
-            # partial-write recovery case. Never resurrect a state at/after marker.
-            if _reversal_new_state_needs_recovery(latest_new, new_event_key, marker_sent_at):
-                marker_status = str((marker or {}).get("delivery_status") or "UNKNOWN").upper()
-                if marker_status not in {"SENT", "UNKNOWN"}:
-                    marker_status = "UNKNOWN"
-                store.record_notification(
-                    new_event_key, (marker or {}).get("telegram_message_id"),
-                    recipient_key=recipient_key, event_group=new_group,
-                    fingerprint=new_fingerprint, event_state="ACTIVE", direction=new_direction,
-                    invalidation_level=new_level,
-                    pair=str((new_result.technical or {}).get("binance_symbol") or symbol),
-                    scenario_code=_scenario_code(new_result.scenario), contract_type=contract_type,
-                    delivery_status=marker_status,
-                    entry_reference=(marker or {}).get("entry_reference"),
-                    entry_reference_time_ms=(marker or {}).get("entry_reference_time_ms"),
-                    entry_reference_1h_open_time_ms=(marker or {}).get("entry_reference_1h_open_time_ms"),
-                    entry_reference_type=(marker or {}).get("entry_reference_type"),
-                    strategy_version=(marker or {}).get("strategy_version"),
-                    **_persisted_signal_entry_metadata(marker or {}),
+            _persist_decision_attempt(store,new_result,new_event_key,recipient_key,contract_type,reversal=True)
+            if not guard_passed:
+                if not dry_run:
+                    rejection = (new_result.technical or {}).get("pre_send_guard_rejection") or {}
+                    last_closed = (new_result.technical or {}).get("last_closed_1h") or {}
+                    try:
+                        store.record_pre_send_rejection({
+                            **dict(rejection),
+                            "contract_type": str(contract_type).upper(),
+                            "event_key": new_event_key,
+                            "recipient_key": recipient_key,
+                            "is_reversal": True,
+                            "decision_evidence_status":new_result.technical.get("decision_evidence_status"),
+                            "last_closed_1h_open_time_ms": last_closed.get("open_time_ms"),
+                        })
+                    except Exception as exc:
+                        log.warning(
+                            "Could not persist pre-send reversal rejection for %s: %s",
+                            new_result.symbol, exc,
+                        )
+                outcomes.append({
+                    "type": "reversal", "symbol": symbol, "scenario":new_result.scenario,"sent": False,
+                    "suppressed": True, "reason": "PRE_SEND_PRICE_GUARD",
+                })
+                continue
+            message = format_reversal_message(
+                pair, str(old_direction), old_scenario_label, new_direction, _scenario_code(new_result.scenario)
+            )
+            new_result.technical["send_attempt_at_ms"]=int(datetime.now(timezone.utc).timestamp()*1000)
+            delivery = _send_one(telegram, message, recipient_to_chat[recipient_key])
+            if delivery.get("permanent_failure"):
+                _record_permanent_delivery_failure(
+                    store, reversal_failure_key, recipient_key, contract_type, delivery
                 )
-            continue
-        if len(old_codes) > 1:
-            old_scenario_label = ", ".join(old_codes)
-        else:
-            old_scenario_label = old_codes[0] if old_codes else "предыдущий сценарий"
-        pair = str((new_result.technical or {}).get("binance_symbol") or old_actives[0].get("pair") or symbol)
-        if not _pre_send_price_guard(
-            new_result, new_row, settings,
-            binance_client=binance_client, fetched_at=fetched_at,
-        ):
-            if not dry_run:
-                rejection = (new_result.technical or {}).get("pre_send_guard_rejection") or {}
-                last_closed = (new_result.technical or {}).get("last_closed_1h") or {}
-                try:
-                    store.record_pre_send_rejection({
-                        **dict(rejection),
-                        "contract_type": str(contract_type).upper(),
-                        "event_key": new_event_key,
-                        "recipient_key": recipient_key,
-                        "is_reversal": True,
-                        "last_closed_1h_open_time_ms": last_closed.get("open_time_ms"),
-                    })
-                except Exception as exc:
-                    log.warning(
-                        "Could not persist pre-send reversal rejection for %s: %s",
-                        new_result.symbol, exc,
-                    )
-            outcomes.append({
-                "type": "reversal", "symbol": symbol, "sent": False,
-                "suppressed": True, "reason": "PRE_SEND_PRICE_GUARD",
-            })
-            continue
-        message = format_reversal_message(
-            pair, str(old_direction), old_scenario_label, new_direction, _scenario_code(new_result.scenario)
-        )
-        delivery = _send_one(telegram, message, recipient_to_chat[recipient_key])
-        if delivery.get("permanent_failure"):
-            _record_permanent_delivery_failure(
-                store, reversal_failure_key, recipient_key, contract_type, delivery
-            )
-            outcomes.append({"type": "reversal", "symbol": symbol, "sent": False, "delivery": delivery})
-            continue
-        if delivery.get("sent") or delivery.get("delivery_unknown"):
-            delivery_status = "SENT" if delivery.get("sent") else "UNKNOWN"
-            store.record_notification(
-                reversal_key, delivery.get("message_id"), recipient_key=recipient_key,
-                event_group=f"REVERSAL|{symbol}|{old_direction}|{new_direction}",
-                fingerprint=new_fingerprint, event_state="SENT", direction=new_direction,
-                invalidation_level=new_level, pair=pair,
-                scenario_code=_scenario_code(new_result.scenario),
-                related_event_keys=[str(old["event_key"]) for old in old_actives],
-                contract_type=contract_type, delivery_status=delivery_status,
-                error=str(delivery.get("error") or "") or None,
-                **_signal_entry_metadata(new_result, settings),
-            )
-            reversal_close_open_ms = (new_result.technical or {}).get("last_closed_1h", {}).get("open_time_ms")
-            for old in old_actives:
-                old_group = str(old.get("event_group") or "")
+                outcomes.append({"type": "reversal", "symbol": symbol, "sent": False, "delivery": delivery})
+                break
+            if delivery.get("sent") or delivery.get("delivery_unknown"):
+                delivery_status = "SENT" if delivery.get("sent") else "UNKNOWN"
                 store.record_notification(
-                    f"{reversal_key}|OLD_STATE|{old_group}", delivery.get("message_id"), recipient_key=recipient_key,
-                    event_group=old_group, fingerprint=str(old["fingerprint"]),
-                    event_state="REVERSED", direction=str(old_direction),
-                    invalidation_level=float(old["invalidation_level"]),
-                    pair=str(old.get("pair") or pair), scenario_code=_event_group_parts(old_group)[1].split(" — ", 1)[0],
+                    reversal_key, delivery.get("message_id"), recipient_key=recipient_key,
+                    event_group=f"REVERSAL|{symbol}|{old_direction}|{new_direction}",
+                    fingerprint=new_fingerprint, event_state="SENT", direction=new_direction,
+                    invalidation_level=new_level, pair=pair,
+                    scenario_code=_scenario_code(new_result.scenario),
+                    related_event_keys=[str(old["event_key"]) for old in old_actives],
                     contract_type=contract_type, delivery_status=delivery_status,
-                    related_event_keys=[str(old.get("event_key") or "")],
-                    outcome_as_of_1h_open_time_ms=(
-                        int(reversal_close_open_ms) if isinstance(reversal_close_open_ms, int) else None
-                    ),
+                    error=str(delivery.get("error") or "") or None,
+                    **_signal_entry_metadata(new_result, settings),
+                    signal_telemetry=_signal_open_telemetry(new_result,settings,fetched_at=fetched_at),
                 )
-                reversed_groups.add((old_group, recipient_key))
-            store.record_notification(
-                new_event_key, delivery.get("message_id"), recipient_key=recipient_key,
-                event_group=new_group, fingerprint=new_fingerprint, event_state="ACTIVE",
-                direction=new_direction, invalidation_level=new_level, pair=pair,
-                scenario_code=_scenario_code(new_result.scenario), contract_type=contract_type,
-                delivery_status=delivery_status,
-                **_signal_entry_metadata(new_result, settings, fetched_at=fetched_at),
-                signal_telemetry=_signal_open_telemetry(new_result, settings, fetched_at=fetched_at),
-            )
-        elif not delivery.get("permanent_failure"):
-            # Do not send a separate cancellation for the same old setup in this
-            # run after its combined reversal message hit a retryable failure.
-            pending_reversal_groups.update(
-                (str(old.get("event_group") or ""), recipient_key) for old in old_actives
-            )
-        outcomes.append({"type": "reversal", "symbol": symbol, "sent": bool(delivery.get("sent")), "delivery": delivery})
+                reversal_close_open_ms = (new_result.technical or {}).get("last_closed_1h", {}).get("open_time_ms")
+                for old in old_actives:
+                    old_group = str(old.get("event_group") or "")
+                    store.record_notification(
+                        f"{reversal_key}|OLD_STATE|{old_group}", delivery.get("message_id"), recipient_key=recipient_key,
+                        event_group=old_group, fingerprint=str(old["fingerprint"]),
+                        event_state="REVERSED", direction=str(old_direction),
+                        invalidation_level=float(old["invalidation_level"]),
+                        pair=str(old.get("pair") or pair), scenario_code=_event_group_parts(old_group)[1].split(" — ", 1)[0],
+                        contract_type=contract_type, delivery_status=delivery_status,
+                        related_event_keys=[str(old.get("event_key") or "")],
+                        outcome_as_of_1h_open_time_ms=(
+                            int(reversal_close_open_ms) if isinstance(reversal_close_open_ms, int) else None
+                        ),
+                    )
+                    reversed_groups.add((old_group, recipient_key))
+                store.record_notification(
+                    new_event_key, delivery.get("message_id"), recipient_key=recipient_key,
+                    event_group=new_group, fingerprint=new_fingerprint, event_state="ACTIVE",
+                    direction=new_direction, invalidation_level=new_level, pair=pair,
+                    scenario_code=_scenario_code(new_result.scenario), contract_type=contract_type,
+                    delivery_status=delivery_status,
+                    **_signal_entry_metadata(new_result, settings, fetched_at=fetched_at),
+                    signal_telemetry=_signal_open_telemetry(new_result, settings, fetched_at=fetched_at),
+                )
+            elif not delivery.get("permanent_failure"):
+                # Do not send a separate cancellation for the same old setup in this
+                # run after its combined reversal message hit a retryable failure.
+                pending_reversal_groups.update(
+                    (str(old.get("event_group") or ""), recipient_key) for old in old_actives
+                )
+            outcomes.append({"type": "reversal", "symbol": symbol, "sent": bool(delivery.get("sent")), "delivery": delivery})
+            break
 
     # Reconcile durable reversal markers independently of the current candidate
     # list. A process may die after Telegram accepted the reversal and after all
@@ -3021,9 +3199,8 @@ def _collect_notifications(
             marker_level = None
         if marker_level is not None and (not math.isfinite(marker_level) or marker_level <= 0):
             marker_level = None
-        # Clean-start state has a complete reversal marker. Incomplete markers
-        # belong to an incompatible pre-clean-start schema and are never rebuilt
-        # from a later candidate or inferred market state.
+        # A reversal marker must have a complete immutable entry reference.
+        # Never reconstruct it from subsequent market data.
         if marker_level is None:
             log.error("Ignoring incomplete reversal marker %s: invalidation level is missing", marker.get("event_key"))
             continue
@@ -3225,10 +3402,12 @@ def _collect_notifications(
     for recipient_key, items in normal_by_recipient.items():
         for result, row, identity in items:
             group, event_key, fingerprint, level = identity
-            if not _pre_send_price_guard(
+            guard_passed = _pre_send_price_guard(
                 result, row, settings,
                 binance_client=binance_client, fetched_at=fetched_at,
-            ):
+            )
+            _persist_decision_attempt(store,result,event_key,recipient_key,contract_type,reversal=False)
+            if not guard_passed:
                 if not dry_run:
                     rejection = (result.technical or {}).get("pre_send_guard_rejection") or {}
                     last_closed = (result.technical or {}).get("last_closed_1h") or {}
@@ -3239,6 +3418,7 @@ def _collect_notifications(
                             "event_key": event_key,
                             "recipient_key": recipient_key,
                             "is_reversal": False,
+                            "decision_evidence_status":result.technical.get("decision_evidence_status"),
                             "last_closed_1h_open_time_ms": last_closed.get("open_time_ms"),
                         })
                     except Exception as exc:
@@ -3261,6 +3441,7 @@ def _collect_notifications(
 
             # One call to sendMessage per signal. Do not combine messages,
             # prepend a batch heading, or place separator lines between signals.
+            result.technical["send_attempt_at_ms"]=int(datetime.now(timezone.utc).timestamp()*1000)
             delivery = _send_one(telegram, message, recipient_to_chat[recipient_key])
             if delivery.get("permanent_failure"):
                 _record_permanent_delivery_failure(
@@ -3381,6 +3562,15 @@ def _archive_universe_candles_1h(
     return written
 
 
+def _optional_terminal_progress(store, **kwargs):
+    try:
+        method=getattr(store,"pending_terminal_progress",None)
+        return method(**kwargs) if method is not None else []
+    except Exception:
+        log.exception("Terminal progress lookup unavailable; notifications remain independent")
+        return []
+
+
 def _maintain_active_positions_after_coinalyze_timeout(
     settings: Settings, store: Store, *, dry_run: bool = False,
 ) -> dict[str, Any]:
@@ -3393,7 +3583,9 @@ def _maintain_active_positions_after_coinalyze_timeout(
         if (key := _recipient_storage_key(str(chat_id), settings)) is not None
     ]
     active_states = store.active_notification_states(recipient_keys=recipient_keys)
-    if not active_states:
+    pending = _optional_terminal_progress(store,recipient_keys=recipient_keys)
+    maintenance_states=active_states+pending
+    if not maintenance_states:
         log.info("COINALYZE_TIMEOUT_MAINTENANCE_OK: no ACTIVE positions to monitor")
         return {"active_positions": 0, "cancellations_checked": 0, "signal_progress_records": 0, "notifications": []}
 
@@ -3405,7 +3597,7 @@ def _maintain_active_positions_after_coinalyze_timeout(
     )
     symbols = sorted({
         str(item.get("event_group") or "").split("|", 1)[0].upper()
-        for item in active_states
+        for item in maintenance_states
         if str(item.get("event_group") or "").split("|", 1)[0]
     })
     technical_by_symbol: dict[str, dict[str, Any]] = {}
@@ -3414,7 +3606,7 @@ def _maintain_active_positions_after_coinalyze_timeout(
         # Only the closed 1H series is needed for invalidation and progress;
         # deliberately skip Coinalyze, 4H context, order book and entry analysis.
         matching = [
-            item for item in active_states
+            item for item in maintenance_states
             if str(item.get("event_group") or "").split("|", 1)[0].upper() == symbol
         ]
         resolved_pair = str((matching[0].get("pair") if matching else None) or symbol).upper()
@@ -3459,7 +3651,7 @@ def _maintain_active_positions_after_coinalyze_timeout(
     progress_failed = False
     try:
         progress_records = _record_signal_progress(
-            store, active_states, candles_by_symbol,
+            store, (store.active_notification_states(recipient_keys=recipient_keys) + _optional_terminal_progress(store,recipient_keys=recipient_keys)) if hasattr(store,"pending_terminal_progress") else active_states, candles_by_symbol,
             binance_client=binance,
             resolve_ambiguous_with_5m=bool(scanner_cfg.get("resolve_ambiguous_with_5m", True)),
         )
@@ -3485,6 +3677,7 @@ def _maintain_active_positions_after_coinalyze_timeout(
 def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[str, Any]:
     scan_started = monotonic()
     use_dry_run = settings.dry_run if dry_run is None else dry_run
+    ensure_state_schema(settings.data_dir, create=not use_dry_run)
     store = Store(settings.data_dir, create_files=not use_dry_run)
     run_id = None
     if not use_dry_run:
@@ -3510,24 +3703,18 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
                 retry_after_seconds=cooldown_remaining,
             )
         try:
-            scrape = fetch_table(
-                url=settings.coinalyze_url,
-                p_sid=settings.coinalyze_p_sid,
-                chat_sid=settings.coinalyze_chat_sid,
-                max_pages=settings.coinalyze_max_pages,
-                headless=settings.coinalyze_headless,
-                timeout_ms=settings.coinalyze_timeout_ms,
-                page_attempts=getattr(settings, "coinalyze_page_attempts", 3),
-                retry_backoff_sec=getattr(settings, "coinalyze_retry_backoff_sec", 3.0),
-            )
-        except CoinalyzeTimeoutError as exc:
+            scrape, source_health = _fetch_with_flow_recovery(settings)
+        except CoinalyzeError as exc:
+            failure = ("COINALYZE_TIMEOUT" if isinstance(exc, CoinalyzeTimeoutError)
+                       else "COINALYZE_INCOMPLETE_UNIVERSE" if isinstance(exc, IncompleteUniverseError)
+                       else "COINALYZE_SOURCE_ERROR")
             maintenance = _maintain_active_positions_after_coinalyze_timeout(
                 settings, store, dry_run=use_dry_run,
             )
             delivery_retry = _has_retryable_notification_failures(maintenance.get("notifications", []))
             incomplete = (maintenance["cancellations_checked"] < maintenance["active_positions"]
                           or maintenance.get("progress_failed") or delivery_retry)
-            status = "COINALYZE_TIMEOUT_MAINTENANCE_PARTIAL" if incomplete else "COINALYZE_TIMEOUT_MAINTENANCE_OK"
+            status = f"{failure}_MAINTENANCE_PARTIAL" if incomplete else f"{failure}_MAINTENANCE_OK"
             if incomplete:
                 log.warning("%s: checked %s/%s active alerts", status,
                             maintenance["cancellations_checked"], maintenance["active_positions"])
@@ -3540,10 +3727,38 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
                 "contract_type": "UNKNOWN",
                 "results": [],
                 "notifications": maintenance.get("notifications", []),
-                "alert_guard": "COINALYZE_TIMEOUT_MAINTENANCE_ONLY",
+                "alert_guard": f"{failure}_MAINTENANCE_ONLY",
                 "maintenance": maintenance,
                 "poll_state_updated": False,
             }
+        source_degraded = source_health["status"] == "DEGRADED_FLOW"
+        if source_degraded:
+            log.warning("COINALYZE_FLOW_DEGRADED: new entries/reversals blocked; "
+                        "existing alert checks continue; valid non-flow fields retained: %s", source_health)
+        # Compare with prior persisted observation without reading an unrelated
+        # account or exposing credentials. The ordinary poll marker remains
+        # untouched during a degraded run.
+        try:
+            if not source_degraded and source_health["status"] == "OK":
+                for day in (scrape.fetched_at, scrape.fetched_at - timedelta(days=1)):
+                    prior = [r for r in read_candidate_day(store.candidate_observations_dir, day.strftime("%Y-%m-%d"),
+                                                              earliest=scrape.fetched_at-timedelta(hours=2), latest=scrape.fetched_at,
+                                                              deadline=monotonic()+2.0)
+                             if r.get("contract_type") == scrape.contract_type
+                             and str(r.get("fetched_at", "")) < scrape.fetched_at.isoformat()]
+                    if prior:
+                        previous = prior[-1]
+                        previous_stats = previous.get("stats") or {}
+                        if ((previous.get("source_health") or {}).get("status") == "DEGRADED_FLOW"
+                                or (previous_stats.get("row_count", 0) > 0
+                                    and (previous_stats.get("f_count") == 0 or previous_stats.get("s_count") == 0))):
+                            source_health["status"] = "RECOVERED_FLOW"
+                            log.warning("COINALYZE_FLOW_RECOVERED: complete F/S availability restored")
+                        break
+        except Exception:
+            # Optional historical source-health diagnostics must never prevent
+            # active lifecycle checks or new entries from a good live table.
+            log.exception("Previous flow health diagnostic unavailable")
         # Dry runs use the 4H duplicate-snapshot comparison but never mutate
         # the last-successful-live-poll marker.
         unchanged = (
@@ -3557,6 +3772,7 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
         snapshot_saved = False
         snapshot_pending = (
             not use_dry_run
+            and not source_degraded
             and not unchanged
             and store.snapshot_due(
                 scrape.fetched_at,
@@ -3592,14 +3808,20 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
             stats.warnings.append("Missing recognized optional/required columns: " + ", ".join(scrape.missing_columns))
         if scrape.missing_required_columns:
             stats.warnings.append(
-                "Some legacy P1 diagnostic fields are missing; affected scenario checks remain UNKNOWN: "
+                "Some P1 diagnostic fields are missing; affected scenario checks remain UNKNOWN: "
                 + ", ".join(scrape.missing_required_columns)
             )
         if scrape.contract_type == "UNKNOWN":
             stats.warnings.append("Perpetual vs All Contracts could not be verified")
+        if source_degraded:
+            stats.warnings.append("COINALYZE_FLOW_DEGRADED: no new entries/reversals or independent 4H snapshot")
+        elif source_health["status"] == "RECOVERED_FLOW":
+            stats.warnings.append("COINALYZE_FLOW_RECOVERED: F/S coverage returned")
+        chart_selection = {}
         candidate_symbols = _preliminary_candidate_symbols(
             enriched, stats, settings, store, contract_type=scrape.contract_type,
             as_of=scrape.fetched_at, current_observations=current_observations,
+            selection_diagnostics=chart_selection,
         )
         binance = BinanceClient(
             settings.binance_base_url,
@@ -3614,34 +3836,48 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
         active_states_before_scan = store.active_notification_states(
             recipient_keys=recipient_keys, contract_type=scrape.contract_type
         )
+        terminal_pending=_optional_terminal_progress(store,recipient_keys=recipient_keys,contract_type=scrape.contract_type)
         # Active notification event groups use Coinalyze symbols, while
         # their ``pair`` field stores the resolved Binance USD-M symbol.
         active_coinalyze_symbols = {
             str(item.get("event_group") or "").split("|", 1)[0].upper()
-            for item in active_states_before_scan
+            for item in active_states_before_scan + terminal_pending
             if str(item.get("event_group") or "").split("|", 1)[0]
         }
+        terminal_symbols={str(item.get("event_group") or "").split("|",1)[0].upper() for item in terminal_pending}
+        candidate_symbols.update(terminal_symbols)
+        for symbol in terminal_symbols:
+            chart_selection[symbol]={"status":"TERMINAL_PROGRESS_PENDING"}
         chart_started = monotonic()
         chart_settings = copy(settings)
         chart_settings.p1 = {**settings.p1, "scanner": {**settings.p1.get("scanner", {}), "fetch_15m_context": False}}
         technical_by_symbol: dict[str, dict[str, Any]] = {}
         candles_1h_by_symbol: dict[str, list[Candle]] = {}
-        for index, symbol in enumerate(sorted(candidate_symbols), start=1):
-            log.info("Fetching candles for chart candidate %d/%d: %s", index, len(candidate_symbols), symbol)
-            if symbol.upper() in active_coinalyze_symbols:
-                technical = _technical_for_symbol(
-                    binance, symbol, chart_settings, include_outcome_history=True
-                )
-            else:
-                # Keep the established call shape for the common path and
-                # existing integrations that wrap this function.
-                technical = _technical_for_symbol(binance, symbol, chart_settings)
-            outcome_candles = technical.pop("_candles_1h", [])
-            candles_1h_by_symbol[symbol.upper()] = outcome_candles
-            resolved_pair = str(technical.get("binance_symbol") or "").upper()
-            if resolved_pair and symbol.upper() in active_coinalyze_symbols:
-                candles_1h_by_symbol[resolved_pair] = outcome_candles
-            technical_by_symbol[symbol] = technical
+        try:
+            for index, symbol in enumerate(sorted(candidate_symbols, key=lambda x:(x.upper() not in active_coinalyze_symbols,x)), start=1):
+                log.info("Fetching candles for chart candidate %d/%d: %s", index, len(candidate_symbols), symbol)
+                if symbol.upper() in active_coinalyze_symbols:
+                    technical = _technical_for_symbol(
+                        binance, symbol, chart_settings, include_outcome_history=True
+                    )
+                else:
+                    # Keep the established call shape for the common path and
+                    # existing integrations that wrap this function.
+                    technical = _technical_for_symbol(binance, symbol, chart_settings)
+                outcome_candles = technical.pop("_candles_1h", [])
+                candles_1h_by_symbol[symbol.upper()] = outcome_candles
+                resolved_pair = str(technical.get("binance_symbol") or "").upper()
+                if resolved_pair and symbol.upper() in active_coinalyze_symbols:
+                    candles_1h_by_symbol[resolved_pair] = outcome_candles
+                technical_by_symbol[symbol] = technical
+        except BinanceScanAbortError:
+            if active_states_before_scan and technical_by_symbol and not use_dry_run:
+                # Earlier active-chart results remain usable; no new entries are
+                # permitted from an incomplete chart pass.
+                _collect_notifications([], [], settings, store, False, False,
+                    technical_by_symbol=technical_by_symbol,
+                    candles_1h_by_symbol=candles_1h_by_symbol, binance_client=binance)
+            raise
         chart_ready = sum(
             isinstance(item.get("last_closed_1h"), dict)
             and isinstance((context := item.get("context_4h")), dict)
@@ -3656,6 +3892,9 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
             )
 
         results: list[ScenarioResult] = []
+        source_rows_by_symbol = {r.symbol: Store._row_payload(r) for r in scrape.rows}
+        source_poll_hash = store._canonical_snapshot(scrape.contract_type,scrape.rows)
+        source_start_ms = int((scrape.sample_started_at or scrape.fetched_at).timestamp()*1000)
         for row in enriched:
             # Use only durable observations for multi-snapshot patterns. An
             # unchanged Coinalyze poll is deliberately not a new independent sample.
@@ -3677,7 +3916,10 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
             )
             for scenario_result in scenario_results:
                 # Preserve both global diagnostics (order book/context) and scenario-specific predicates.
-                scenario_result.technical = {**technical, **scenario_result.technical}
+                scenario_result.technical = {**technical, **scenario_result.technical,
+                    "coinalyze_sample_started_at_ms":source_start_ms,
+                    "source_poll_hash":source_poll_hash,
+                    "source_row_at_decision":source_rows_by_symbol.get(row.symbol)}
             results.extend(scenario_results)
 
         if snapshot_pending:
@@ -3701,6 +3943,8 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
         scanner_cfg = settings.p1.get("scanner", {})
 
         allowed, guard_reason = _can_send_alerts(scrape, settings)
+        if source_degraded:
+            allowed, guard_reason = False, "COINALYZE_FLOW_DEGRADED"
         # A fresh closed Binance 1H candle can confirm a new trigger even when
         # Coinalyze ratios are unchanged. Event identity and active lifecycle
         # state provide idempotency; unchanged polls still do not create 4H
@@ -3777,12 +4021,14 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
                 market_record.pop("raw", None)
                 observation_symbols.append({
                     "symbol": item.market.symbol,
+                    "chart_selection": chart_selection.get(item.market.symbol,{"status":"NOT_SELECTED"}),
                     "market": market_record,
                     "derived": {
                         "f_adj": item.f_adj, "s_adj": item.s_adj,
                         "f_rank_desc": item.f_rank_desc, "s_rank_desc": item.s_rank_desc,
                         "f_strong_buy": item.f_strong_buy, "f_strong_sell": item.f_strong_sell,
                         "s_strong_buy": item.s_strong_buy, "s_strong_sell": item.s_strong_sell,
+                        "flow_rank_certainty": item.flow_rank_certainty,
                         "quality_flags": list(item.quality_flags),
                         "diagnostic_notes": list(item.diagnostic_notes),
                     },
@@ -3802,6 +4048,9 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
                 "row_count": len(scrape.rows),
                 "watch_symbol_count": len(observation_symbols),
                 "universe_coverage": "FULL",
+                "source_health": source_health,
+                "source_poll_hash":source_poll_hash,
+                "coinalyze_sample_started_at_ms":source_start_ms,
                 "watch_threshold_max_failed_checks": max_failed_checks_for_watch,
                 "coinalyze_unchanged_vs_last_poll": bool(unchanged),
                 "independent_4h_snapshot_due": bool(snapshot_pending),
@@ -3819,18 +4068,23 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
         # Outcome measurement is also optional telemetry. Run it only after
         # cancellations/reversals/new alerts have been delivered; its 5m probes
         # must never hold up the live notification path.
-        if not use_dry_run and active_states_before_scan:
+        active_progress_failed = False
+        if not use_dry_run and (active_states_before_scan or terminal_pending):
             try:
+                progress_states=(store.active_notification_states(recipient_keys=recipient_keys,contract_type=scrape.contract_type)
+                    +_optional_terminal_progress(store,recipient_keys=recipient_keys,contract_type=scrape.contract_type)) if hasattr(store,"pending_terminal_progress") else active_states_before_scan
                 _record_signal_progress(
-                    store, active_states_before_scan, candles_1h_by_symbol,
+                    store, progress_states, candles_1h_by_symbol,
                     binance_client=binance,
                     resolve_ambiguous_with_5m=bool(scanner_cfg.get("resolve_ambiguous_with_5m", True)),
                 )
             except BinanceScanAbortError as exc:
+                active_progress_failed = True
                 optional_binance_aborted = True
                 _persist_binance_cooldown(store, exc, context="signal-progress measurement")
                 log.warning("Optional signal-progress measurement stopped after Binance guard: %s", exc)
             except Exception:
+                active_progress_failed = True
                 log.exception("Optional signal-progress measurement failed; notifications already processed")
 
         diagnostics_deadline = min(scan_started + 240.0, monotonic() + 60.0)
@@ -4094,15 +4348,27 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
             if not use_dry_run:
                 record = observation_record("POST_NOTIFICATION", dynamics_by_symbol, market_context_by_symbol)
                 record["diagnostics_completeness"] = "PARTIAL" if monotonic() >= diagnostics_deadline or optional_binance_aborted else "NOT_EXHAUSTED"
-                store.record_candidate_observation(record, replace_base=True)
+                store.record_candidate_observation(record)
 
             log.info("Post-notification diagnostics duration: %.3fs", monotonic() - diagnostics_started)
         except Exception:
             log.exception("Post-notification diagnostics failed; notifications already processed")
         visible_results = [r for r in results if r.near_candidate or r.status in {"PREPARATION", "WAIT_BOUNCE", "OBSERVATION_AFTER_BOUNCE"}]
+        status = "COINALYZE_FLOW_DEGRADED" if source_degraded else "OK"
         if run_id is not None:
-            store.finish_run(run_id, len(scrape.rows), len(visible_results), "OK")
+            store.finish_run(run_id, len(scrape.rows), len(visible_results), status)
         retryable_delivery_failures = _has_retryable_notification_failures(notifications)
+        checked_active = sum(1 for active in active_states_before_scan
+                             if _usable_hour(technical_by_symbol.get(
+                                 str(active.get("event_group") or "").split("|", 1)[0].upper(), {}
+                             ).get("last_closed_1h")))
+        active_maintenance = {
+            "active_positions": len(active_states_before_scan),
+            "cancellations_checked": checked_active,
+            "progress_failed": active_progress_failed,
+            "status": ("PARTIAL" if checked_active < len(active_states_before_scan)
+                       or active_progress_failed or retryable_delivery_failures else "OK"),
+        }
         if retryable_delivery_failures:
             log.warning(
                 "Last-poll marker not advanced: at least one notification has a retryable delivery failure"
@@ -4120,7 +4386,9 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
             poll_state_updated = True
         log.info("Scan complete: rows=%d near-scenarios=%d contract=%s", len(scrape.rows), len(visible_results), scrape.contract_type)
         return {
-            "status": "OK",
+            "status": status,
+            "source_health": source_health,
+            "active_maintenance": active_maintenance,
             "rows": len(scrape.rows),
             "contract_type": scrape.contract_type,
             "missing_columns": scrape.missing_columns,
@@ -4134,11 +4402,6 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
             "poll_state_updated": poll_state_updated,
             "alert_guard": guard_reason,
         }
-    except IncompleteUniverseError as exc:
-        if run_id is not None:
-            store.finish_run(run_id, 0, 0, "INCOMPLETE_UNIVERSE", str(exc))
-        log.exception("Coinalyze universe incomplete; no analysis/notifications sent")
-        raise
     except BinanceScanAbortError as exc:
         if run_id is not None:
             store.finish_run(run_id, 0, 0, "BINANCE_ABORT", str(exc))

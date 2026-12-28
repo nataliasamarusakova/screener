@@ -5,6 +5,7 @@ import math
 from time import monotonic
 from statistics import median
 from bisect import bisect_left, bisect_right
+from .observation import read_candidate_day
 
 FIELDS = {'futures_imbalance_4h': (15,30,60,120,240), 'spot_imbalance_4h': (30,60,120,240,480), 'oi_chg4h_pct': (60,120,240), 'oi_chg24_pct': (15,30,60), 'pfr_oiw_pct': (30,120,720,1440), 'fr_oiw_pct': (120,240), 'liq_long24_usd': (60,120,240), 'ls_ratio_1h': (60,240,720), 'ls_ratio_1d': (60,240,720), 'price': (15,60,240), 'oi_usd': (15,60,120,240)}
 
@@ -43,34 +44,32 @@ def build_dynamics(directory, as_of, contract_type, rows, symbols, *, min_rank_r
     horizons=set(h for hs in fields.values() for h in hs)|{480}
     # Read only the two preceding UTC days and current day; never use future observations.
     for day in range((as_of.date() - (as_of-timedelta(hours=25)).date()).days + 1):
-        path=directory / ((as_of-timedelta(days=day)).strftime('%Y-%m-%d')+'.jsonl')
-        if not path.exists(): continue
-        with path.open("rb") as f:
-            for line in f:
-                if deadline is not None and monotonic() >= deadline: return {}
-                try: rec=json.loads(line)
-                except ValueError: continue
-                if not isinstance(rec, dict) or not isinstance(rec.get("symbols"), list): continue
-                t=timestamp(rec.get('fetched_at'))
-                if t is None or t>=as_of or t<as_of-timedelta(hours=25) or str(rec.get('contract_type','')).upper()!=str(contract_type).upper(): continue
-                age=(as_of-t).total_seconds()/60
-                if not any(h <= age <= h+15 for h in horizons): continue
-                valid = []
-                for item in rec["symbols"]:
-                    if not isinstance(item, dict) or not isinstance(item.get("symbol"), str):
-                        continue
-                    market = item.get("market")
-                    if not isinstance(market, dict):
-                        continue
-                    derived = item.get("derived")
-                    flags = derived.get("quality_flags") if isinstance(derived, dict) else None
-                    valid.append(dict(market, symbol=item["symbol"],
-                                      quality_flags=flags if isinstance(flags, list) else ["UNKNOWN_QUALITY"]))
-                history[t] = snapshot(valid, min_rank_rows)
-                if rec.get("universe_coverage") != "FULL" or len(history[t]) != len(rec["symbols"]):
-                    for r in history[t].values():
-                        for k in list(r):
-                            if k.endswith(("_rank", "_relative_median")): r[k]=None
+        date=(as_of-timedelta(days=day)).strftime('%Y-%m-%d')
+        for rec in read_candidate_day(directory, date, deadline=deadline,
+                                      earliest=as_of-timedelta(hours=25), latest=as_of,
+                                      predicate=lambda t: any(h <= (as_of-t).total_seconds()/60 <= h+15 for h in horizons)):
+            if deadline is not None and monotonic() >= deadline: return {}
+            if not isinstance(rec, dict) or not isinstance(rec.get("symbols"), list): continue
+            t=timestamp(rec.get('fetched_at'))
+            if t is None or t>=as_of or t<as_of-timedelta(hours=25) or str(rec.get('contract_type','')).upper()!=str(contract_type).upper(): continue
+            age=(as_of-t).total_seconds()/60
+            if not any(h <= age <= h+15 for h in horizons): continue
+            valid = []
+            for item in rec["symbols"]:
+                if not isinstance(item, dict) or not isinstance(item.get("symbol"), str):
+                    continue
+                market = item.get("market")
+                if not isinstance(market, dict):
+                    continue
+                derived = item.get("derived")
+                flags = derived.get("quality_flags") if isinstance(derived, dict) else None
+                valid.append(dict(market, symbol=item["symbol"],
+                                  quality_flags=flags if isinstance(flags, list) else ["UNKNOWN_QUALITY"]))
+            history[t] = snapshot(valid, min_rank_rows)
+            if rec.get("universe_coverage") != "FULL" or len(history[t]) != len(rec["symbols"]):
+                for r in history[t].values():
+                    for k in list(r):
+                        if k.endswith(("_rank", "_relative_median")): r[k]=None
     anchors={h:sorted((t for t in history if as_of-timedelta(minutes=h+15)<=t<=as_of-timedelta(minutes=h)), reverse=True) for h in horizons}
     out={}
     for symbol in symbols:
@@ -92,9 +91,23 @@ def build_dynamics(directory, as_of, contract_type, rows, symbols, *, min_rank_r
             value=b-a if a is not None and b is not None else None
             evidence[field]={'from':t1.isoformat() if t1 else None,'to':t2.isoformat() if t2 else None,'from_value':a,'to_value':b,'value':value,'actual_minutes':(t2-t1).total_seconds()/60 if t1 and t2 else None,'from_quality_flags':history[t1].get(symbol,{}).get('quality_flags',[]) if t1 else None,'to_quality_flags':history[t2].get(symbol,{}).get('quality_flags',[]) if t2 else None}
             return value
+        def sequence(first_field, second_field, sa, sb):
+            first=stage(first_field,480,120)
+            leg1=evidence[first_field]
+            leg2=changes.get(f'{second_field}:120m',{})
+            end1,start2=timestamp(leg1.get('to')),timestamp(leg2.get('from'))
+            if end1 is None or start2 is None or end1>start2:
+                return None
+            return both(first,leg2.get('value'),sa,sb)
         pfr=val('pfr_oiw_pct_relative_btc',720)
-        out[symbol]={'schema_version':3,'hypothesis_version':1,'stage_evidence':evidence,'source':'COINALYZE_POLL','as_of':as_of.isoformat(),'universe_size':len(current),'rank_populations':{k:v for k,v in now.items() if k.endswith('_population')},'computed_at':datetime.now(timezone.utc).isoformat(),'changes':changes,'diagnostic_only':True,'long_hypotheses':{'SPOT_LIQ_SEQUENCE':both(stage('spot_imbalance_4h',480,120),val('liq_long24_usd',120),1,-1),'FUNDING_OI_SEQUENCE':both(stage('pfr_oiw_pct',480,120),val('oi_usd',120),-1,1),'RELATIVE_FUNDING_COOLING':None if pfr is None else pfr<0}}
-        components = {'SPOT_LIQ_SEQUENCE': [evidence.get('spot_imbalance_4h'), changes.get('liq_long24_usd:120m')], 'FUNDING_OI_SEQUENCE': [evidence.get('pfr_oiw_pct'), changes.get('oi_usd:120m')], 'RELATIVE_FUNDING_COOLING': [changes.get('pfr_oiw_pct_relative_btc:720m')]}
-        out[symbol]['hypothesis_quality'] = {name: ('UNKNOWN' if any(not c or c.get('value') is None for c in parts) else 'FLAGGED' if any(c.get('from_quality_flags') or c.get('to_quality_flags') for c in parts) else 'CLEAN') for name,parts in components.items()}
-        out[symbol]['formula_variants'] = {'chg24_pct_relative_btc': 'rolling_24h_return_spread_delta', 'FUNDING_OI_SEQUENCE': 'experimental_8h_2h_0h_usd_oi'}
+        hypotheses={
+            'SPOT_LIQ_SEQUENCE':sequence('spot_imbalance_4h','liq_long24_usd',1,-1),
+            'FUNDING_OI_SEQUENCE':sequence('pfr_oiw_pct','oi_usd',-1,1),
+            'FUNDING_OI_BASE_PROXY_SEQUENCE':sequence('pfr_oiw_pct','oi_base_proxy',-1,1),
+            'RELATIVE_FUNDING_COOLING':None if pfr is None else pfr<0,
+        }
+        out[symbol]={'schema_version':3,'hypothesis_version':2,'stage_evidence':evidence,'source':'COINALYZE_POLL','as_of':as_of.isoformat(),'universe_size':len(current),'rank_populations':{k:v for k,v in now.items() if k.endswith('_population')},'computed_at':datetime.now(timezone.utc).isoformat(),'changes':changes,'diagnostic_only':True,'long_hypotheses':hypotheses}
+        components = {'SPOT_LIQ_SEQUENCE': [evidence.get('spot_imbalance_4h'), changes.get('liq_long24_usd:120m')], 'FUNDING_OI_SEQUENCE': [evidence.get('pfr_oiw_pct'), changes.get('oi_usd:120m')], 'FUNDING_OI_BASE_PROXY_SEQUENCE':[evidence.get('pfr_oiw_pct'),changes.get('oi_base_proxy:120m')], 'RELATIVE_FUNDING_COOLING': [changes.get('pfr_oiw_pct_relative_btc:720m')]}
+        out[symbol]['hypothesis_quality'] = {name: ('UNKNOWN' if hypotheses[name] is None or any(not c or c.get('value') is None for c in parts) else 'FLAGGED' if any(c.get('from_quality_flags') or c.get('to_quality_flags') for c in parts) else 'CLEAN') for name,parts in components.items()}
+        out[symbol]['formula_variants'] = {'chg24_pct_relative_btc': 'rolling_24h_return_spread_delta', 'FUNDING_OI_SEQUENCE': 'experimental_8h_2h_0h_usd_oi','FUNDING_OI_BASE_PROXY_SEQUENCE':'experimental_8h_2h_0h_oi_usd_divided_by_price_proxy'}
     return out

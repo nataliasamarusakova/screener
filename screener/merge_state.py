@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import filecmp
 import json
 import os
 import re
@@ -20,7 +21,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .observation import reconcile
+from .state_schema import ensure_state_schema
+from .observation import (reconcile, candidate_paths, candidate_identity, hourly_name,
+                          validate_partition, partition_day, MAX_CANDIDATE_BYTES)
 
 JSONL_FILES = ("snapshots.jsonl", "market_rows.jsonl", "notifications.jsonl")
 
@@ -238,6 +241,8 @@ def _merge_poll_state(remote_path: Path, local_path: Path) -> str:
 
 
 def _monthly_record_timestamp(record: dict[str, Any], *, record_type: str) -> datetime:
+    if record_type == "decision_attempt":
+        return _record_time(record,"attempted_at","decision_attempts")
     field = ("evaluated_at" if record_type == "evaluation" else
              "rejected_at" if record_type == "pre_send_rejection" else "event_at")
     value = record.get(field)
@@ -256,6 +261,8 @@ def _monthly_identity(record: dict[str, Any], *, record_type: str) -> tuple[Any,
             str(record.get("status") or "").upper(),
             record.get("last_closed_1h_open_time_ms"),
         )
+    if record_type == "decision_attempt":
+        return (record.get("decision_id"),)
     if record_type == "pre_send_rejection":
         return (
             str(record.get("contract_type") or "").upper(),
@@ -263,6 +270,7 @@ def _monthly_identity(record: dict[str, Any], *, record_type: str) -> tuple[Any,
             str(record.get("recipient_key") or ""),
             str(record.get("reason") or "").upper(),
             record.get("last_closed_1h_open_time_ms"),
+            record.get("rejected_at"),
         )
     return (
         str(record.get("signal_id") or ""),
@@ -282,22 +290,26 @@ def _merge_monthly_append_only(
     Conflicting outcome identities fail closed. Evaluation and rejection identities
     collapse runner duplicates and retain the first target/remote branch copy.
     """
+    hourly=record_type in {"decision_attempt","pre_send_rejection"}
     filename_pattern = re.compile(r"^\d{4}-\d{2}\.jsonl$")
     records_by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
     for folder in (target_dir, source_dir):
         if not folder.exists():
             continue
-        for path in sorted(folder.iterdir()):
-            if not path.is_file() or not filename_pattern.fullmatch(path.name):
+        paths=candidate_paths(folder) if hourly else sorted(folder.iterdir())
+        for path in paths:
+            if not path.is_file() or (not hourly and not filename_pattern.fullmatch(path.name)):
                 continue
             for record in _read_jsonl(path, strict_tail=True):
+                if hourly:
+                    validate_partition(path.name,_monthly_record_timestamp(record,record_type=record_type))
                 key = _monthly_identity(record, record_type=record_type)
                 identity_fields = key[:5] if record_type == "evaluation" else key[:4]
                 if not all(identity_fields) or key[-1] is None:
                     raise ValueError(f"Invalid {record_type} identity in {path}: {key!r}")
                 previous = records_by_key.get(key)
                 if previous is not None and _canonical(previous) != _canonical(record):
-                    if record_type == "outcome":
+                    if record_type in {"outcome","decision_attempt","pre_send_rejection"}:
                         raise ValueError(f"Conflicting {record_type} records for identity={key!r}")
                     # Evaluation and rejection identities intentionally collapse
                     # runner-specific duplicates. Keep the first target/remote
@@ -308,7 +320,7 @@ def _merge_monthly_append_only(
     grouped: dict[str, list[dict[str, Any]]] = {}
     for record in records_by_key.values():
         stamp = _monthly_record_timestamp(record, record_type=record_type)
-        month = f"{stamp:%Y-%m}.jsonl"
+        month = hourly_name(stamp) if hourly else f"{stamp:%Y-%m}.jsonl"
         grouped.setdefault(month, []).append(record)
 
     result: dict[str, str] = {}
@@ -317,57 +329,46 @@ def _merge_monthly_append_only(
             _monthly_record_timestamp(item, record_type=record_type),
             _canonical(_monthly_identity(item, record_type=record_type)),
         ))
-        result[month] = "".join(_canonical(item) + "\n" for item in records)
+        content="".join(_canonical(item) + "\n" for item in records)
+        if len(content.encode("utf-8"))>MAX_CANDIDATE_BYTES:
+            raise ValueError(f"{record_type} partition exceeds safe Git size: {month}")
+        result[month]=content
     return result
 
-def _merge_candidate_observations(source_dir: Path, target_dir: Path, *, day=None) -> dict[str, str]:
-    """Merge candidate telemetry into UTC daily files; reject all non-daily journals."""
-    filename_pattern = re.compile(r"^\d{4}-\d{2}-\d{2}\.jsonl$")
+def _merge_candidate_observations(source_dir: Path, target_dir: Path, *, day=None, paths=None) -> dict[str, str]:
+    """Reconcile hourly candidate identities by UTC timestamp + contract."""
     records_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-    for folder in (target_dir, source_dir):
-        if not folder.exists():
-            continue
-        for path in ([folder / day] if day else sorted(folder.iterdir())):
-            if not path.is_file() or path.suffix != ".jsonl":
-                continue
-            if not filename_pattern.fullmatch(path.name):
-                raise ValueError(
-                    "candidate_observations accepts only UTC daily YYYY-MM-DD.jsonl files; "
-                    f"unexpected file: {path}"
-                )
-            try:
-                datetime.strptime(path.stem, "%Y-%m-%d")
-            except ValueError as exc:
-                raise ValueError(f"Invalid candidate-observation daily filename: {path}") from exc
-            for record in _read_jsonl(path, strict_tail=True):
-                if record.get("record_type") != "candidate_observation":
-                    raise ValueError(f"Unexpected record type in candidate observation journal: {path}")
-                stamp = _record_time(record, "fetched_at", str(path))
-                contract = str(record.get("contract_type") or "").upper()
-                if (not contract or not isinstance(record.get("symbols"), list)
-                        or any(not isinstance(row, dict) for row in record["symbols"])):
-                    raise ValueError(f"Invalid candidate observation identity in {path}")
-                if path.name != f"{stamp:%Y-%m-%d}.jsonl":
-                    raise ValueError(
-                        f"Candidate observation timestamp does not match UTC file date: "
-                        f"{path.name} contains fetched_at={stamp.isoformat()}"
-                    )
-                key = (contract, stamp.isoformat())
-                previous = records_by_key.get(key)
-                records_by_key[key] = reconcile(previous, record) if previous is not None else record
-
+    for path in (paths if paths is not None else
+                 [*candidate_paths(target_dir, day, strict=day is None),
+                  *candidate_paths(source_dir, day, strict=day is None)]):
+        for record in _read_jsonl(path, strict_tail=True):
+            if record.get("record_type") != "candidate_observation":
+                raise ValueError(f"Unexpected record type in candidate observation journal: {path}")
+            stamp = _record_time(record, "fetched_at", str(path))
+            if (not record.get("contract_type") or not isinstance(record.get("symbols"), list)
+                    or any(not isinstance(row, dict) for row in record["symbols"])):
+                raise ValueError(f"Invalid candidate observation identity in {path}")
+            validate_partition(path.name, stamp)
+            key = candidate_identity(record)
+            previous = records_by_key.get(key)
+            records_by_key[key] = reconcile(previous, record) if previous is not None else record
     grouped: dict[str, list[dict[str, Any]]] = {}
-    for record in records_by_key.values():
-        stamp = _record_time(record, "fetched_at", "candidate_observations")
-        grouped.setdefault(f"{stamp:%Y-%m-%d}.jsonl", []).append(record)
-    result: dict[str, str] = {}
-    for day, records in grouped.items():
-        records.sort(key=lambda item: (
-            _record_time(item, "fetched_at", "candidate_observations"),
-            str(item.get("contract_type") or ""),
-        ))
-        result[day] = "".join(_canonical(item) + "\n" for item in records)
+    for _, record in sorted(records_by_key.items(), key=lambda item: (item[0][1], item[0][0])):
+        grouped.setdefault(hourly_name(record["fetched_at"]), []).append(record)
+    result = {name: "".join(_canonical(item) + "\n" for item in records) for name, records in grouped.items()}
+    for name, content in result.items():
+        if len(content.encode("utf-8")) > MAX_CANDIDATE_BYTES:
+            raise ValueError(f"Candidate observation partition exceeds {MAX_CANDIDATE_BYTES} bytes: {name}")
     return result
+
+
+def _write_candidate_partitions(directory: Path, files: dict[str, str], *, day=None, old_paths=None):
+    # Atomically replace complete current-hour partitions; retention owns
+    # deletions, so merge never removes a file belonging to another hour.
+    for filename, content in files.items():
+        path = directory / filename
+        if not path.exists() or path.read_bytes() != content.encode("utf-8"):
+            _write_atomic(path, content)
 
 
 def _merge_universe_candles_1h(source_dir: Path, target_dir: Path) -> dict[str, str]:
@@ -404,6 +405,8 @@ def _merge_universe_candles_1h(source_dir: Path, target_dir: Path) -> dict[str, 
 def merge_state(source_dir: Path, target_dir: Path, *, isolate_analytics: bool = False) -> None:
     source_dir = Path(source_dir)
     target_dir = Path(target_dir)
+    ensure_state_schema(source_dir,create=False)
+    ensure_state_schema(target_dir,create=True)
     source_snapshots = _read_jsonl(source_dir / "snapshots.jsonl")
     target_snapshots = _read_jsonl(target_dir / "snapshots.jsonl")
     manifests = _merge_snapshots(target_snapshots, source_snapshots)
@@ -431,6 +434,7 @@ def merge_state(source_dir: Path, target_dir: Path, *, isolate_analytics: bool =
             _write_atomic(target_poll, poll_state_content)
 
     streams = {
+        "decision_attempts": lambda a,b: _merge_monthly_append_only(a,b,record_type="decision_attempt"),
         "signal_evaluations": lambda a,b: _merge_monthly_append_only(a,b,record_type="evaluation"),
         "signal_outcomes": lambda a,b: _merge_monthly_append_only(a,b,record_type="outcome"),
         "pre_send_rejections": lambda a,b: _merge_monthly_append_only(a,b,record_type="pre_send_rejection"),
@@ -442,32 +446,63 @@ def merge_state(source_dir: Path, target_dir: Path, *, isolate_analytics: bool =
         write_core()
     def quarantine(name, paths, exc):
         import base64
-        files = {str(f.relative_to(source_dir / name)): base64.b64encode(f.read_bytes()).decode("ascii")
-                 for f in paths if f.is_file()}
-        # Temporary runner paths and branch paths change across Git retries.
+        # Quarantine must never manufacture a GitHub-oversized blob from an
+        # oversized/compressed analytics file. Retain every original byte in
+        # at most 16MiB raw chunks; small ordinary conflicts retain a compact one-file representation.
         error = str(exc)
         for root in (source_dir, target_dir):
             error = error.replace(str(root / name) + os.sep, name + "/")
-        payload = _canonical({"stream": name, "error": error, "encoding": "base64", "files": files})
-        digest = hashlib.sha256(payload.encode()).hexdigest()
-        _write_atomic(target_dir / "analytics_conflicts" / (digest + ".json"), payload + "\n")
+        def save_conflict(payload):
+            content = _canonical(payload)
+            digest = hashlib.sha256(content.encode()).hexdigest()
+            _write_atomic(target_dir / "analytics_conflicts" / (digest + ".json"), content + "\n")
+        existing = [f for f in paths if f.is_file()]
+        chunk_size = 16 * 1024 * 1024
+        if sum(f.stat().st_size for f in existing) <= chunk_size:
+            files = {str(f.relative_to(source_dir / name)): base64.b64encode(f.read_bytes()).decode("ascii")
+                     for f in existing}
+            save_conflict({"stream": name, "error": error, "encoding": "base64", "files": files})
+        else:
+            for file in existing:
+                raw_size = file.stat().st_size
+                with file.open("rb") as stream:
+                    for part in range(max(1, (raw_size + chunk_size - 1) // chunk_size)):
+                        chunk = stream.read(chunk_size)
+                        save_conflict({"stream": name, "error": error, "encoding": "base64",
+                                       "part_index": part, "file_size": raw_size, "part_size_limit": chunk_size,
+                                       "files": {str(file.relative_to(source_dir / name)): base64.b64encode(chunk).decode("ascii")}})
         print(f"::warning::Analytics merge isolated: {name}: {exc}")
 
     for name, merge in streams.items():
         if isolate_analytics and name == "candidate_observations":
-            # Days have disjoint UTC identities. Bound memory and failure scope to one day.
-            for path in sorted((source_dir / name).glob("*.jsonl")):
-                if not path.is_file():
+            # Current UTC-hour journals are disjoint by identity. Merge each
+            # hour independently; a failed hour leaves remote state intact.
+            source_paths = sorted((source_dir / name).glob("*.jsonl"))
+            target_paths = sorted((target_dir / name).glob("*.jsonl"))
+            by_name = [{}, {}]
+            for group, paths in zip(by_name, (source_paths, target_paths)):
+                for path in paths:
+                    if not path.is_file():
+                        continue
+                    try:
+                        partition_day(path.name)
+                        group[path.name] = path
+                    except ValueError as exc:
+                        if group is by_name[0]:
+                            quarantine(name, [path], exc)
+                        else:
+                            print(f"::warning::Invalid remote analytics filename: {path.name}")
+            for filename, local in sorted(by_name[0].items()):
+                remote = by_name[1].get(filename)
+                if remote and filecmp.cmp(local, remote, shallow=False):
                     continue
-                target = target_dir / name / path.name
                 try:
-                    files = merge(source_dir / name, target_dir / name, day=path.name)
-                except (ValueError, OverflowError) as exc:
-                    quarantine(name, [path], exc)
+                    files = merge(source_dir / name, target_dir / name,
+                                  paths=([remote] if remote else []) + [local])
+                except (ValueError, OverflowError, OSError) as exc:
+                    quarantine(name, [local], exc)
                     continue
-                content = files.get(path.name)
-                if content is not None and (not target.exists() or target.read_bytes() != content.encode()):
-                    _write_atomic(target, content)
+                _write_candidate_partitions(target_dir / name, files)
             continue
         try:
             prepared[name] = merge(source_dir / name, target_dir / name)
@@ -478,6 +513,9 @@ def merge_state(source_dir: Path, target_dir: Path, *, isolate_analytics: bool =
     if not isolate_analytics:
         write_core()
     for name, files in prepared.items():
+        if name == "candidate_observations":
+            _write_candidate_partitions(target_dir / name, files)
+            continue
         for filename, content in files.items():
             _write_atomic(target_dir / name / filename, content)
     if isolate_analytics:

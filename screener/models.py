@@ -88,7 +88,7 @@ class ScenarioResult:
     summary: str = ""
 
     def __post_init__(self) -> None:
-        """Attach durable diagnostics without changing legacy scenario status semantics."""
+        """Attach durable diagnostic statuses and explicit failed/unknown checks."""
         self.failed_checks = [
             {"name": check.name, "passed": False, "actual": check.actual, "rule": check.rule}
             for check in self.checks if check.passed is False
@@ -148,7 +148,7 @@ class ScenarioResult:
             parts.append("Unknown checks: " + "; ".join(unknown_text))
 
         if self.status == "NOT_MET":
-            # The public status remains NOT_MET for backwards compatibility.
+            # NOT_MET denotes an unmet setup; diagnostics distinguish why.
             # diagnostic_status distinguishes a known failure from an unknown-only result.
             if parts:
                 self.summary = ". ".join(parts) + "."
@@ -230,6 +230,15 @@ class MarketStats:
     price_count: int
     btc_chg24_pct: float | None
     warnings: list[str] = field(default_factory=list)
+    price_change_count: int = 0
+    f_rank_available: bool | None = None
+    s_rank_available: bool | None = None
+    quality_clean_population: int = 0
+    f_known_quality_clean: int = 0
+    s_known_quality_clean: int = 0
+    flow_tail_count: int = 0
+    median_f_lower: float | None = None
+    median_f_upper: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

@@ -17,6 +17,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .state_schema import ensure_state_schema
 from .merge_state import _canonical, _read_jsonl, _write_atomic
 
 
@@ -35,6 +36,7 @@ def rearm_failed_notification(
     if not event_key or not recipient_key or not contract_type:
         raise ValueError("event_key, recipient_key and contract_type must be non-empty")
 
+    ensure_state_schema(Path(data_dir),create=False)
     path = Path(data_dir) / "notifications.jsonl"
     if not path.is_file():
         raise FileNotFoundError(f"Notification history does not exist: {path}")

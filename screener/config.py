@@ -198,13 +198,6 @@ def load_settings(root: Path = ROOT) -> Settings:
     if not data_dir.is_absolute():
         data_dir = root / data_dir
 
-    obsolete_fee_value = os.getenv("TRADING_FEE_BPS_PER_SIDE", "").strip()
-    if obsolete_fee_value:
-        raise ValueError(
-            "TRADING_FEE_BPS_PER_SIDE is no longer supported. Remove this obsolete Actions variable; "
-            "configure MAKER_FEE_BPS and TAKER_FEE_BPS instead."
-        )
-
     def fee_setting(env_name: str, default: float) -> float:
         value = _float_env(env_name, default)
         if value < 0:

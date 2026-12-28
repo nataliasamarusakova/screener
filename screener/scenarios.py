@@ -205,6 +205,31 @@ def _is_cascade(row: EnrichedRow, thresholds: dict[str, Any] | None = None) -> b
     return True
 
 
+def _strong_flow_confirmation(row: EnrichedRow, stats: MarketStats, sign: int) -> bool | None:
+    f, s = row.market.futures_imbalance_4h, row.market.spot_imbalance_4h
+    if (f is not None and sign*f <= 0) or (s is not None and sign*s <= 0):
+        return False
+    if f is None or s is None:
+        return None
+    key = "buy" if sign > 0 else "sell"
+    f_cert = row.flow_rank_certainty.get("F", {}).get(key)
+    s_cert = row.flow_rank_certainty.get("S", {}).get(key)
+    if f_cert is True or s_cert is True:
+        return True
+    if f_cert is None or s_cert is None:
+        return None
+    return False
+
+
+def _strong_spot_confirmation(row: EnrichedRow, stats: MarketStats, sign: int) -> bool | None:
+    s = row.market.spot_imbalance_4h
+    if s is None:
+        return None
+    if sign*s <= 0:
+        return False
+    return row.flow_rank_certainty.get("S", {}).get("buy" if sign > 0 else "sell")
+
+
 def evaluate_scenarios(
     row: EnrichedRow,
     stats: MarketStats,
@@ -225,9 +250,7 @@ def evaluate_scenarios(
     out: list[ScenarioResult] = []
 
     # LONG A — Trend Continuation
-    flow_ok = None
-    if m.futures_imbalance_4h is not None and m.spot_imbalance_4h is not None:
-        flow_ok = bool(m.futures_imbalance_4h > 0 and m.spot_imbalance_4h > 0 and (row.f_strong_buy or row.s_strong_buy))
+    flow_ok = _strong_flow_confirmation(row, stats, 1)
     checks = [
         _check("F/S positive; at least one strong", flow_ok, f"F={m.futures_imbalance_4h}; S={m.spot_imbalance_4h}; strong_F={row.f_strong_buy}; strong_S={row.s_strong_buy}", "F>0 and S>0 and (F or S in top 15%)"),
         _check("OI 4H growth", _ge(m.oi_chg4h_pct, oi_min), f"{m.oi_chg4h_pct}% (threshold +{oi_min}%)", f">={oi_min}%"),
@@ -262,7 +285,7 @@ def evaluate_scenarios(
     spot_seq = technical.get("spot_sequence_ok")
     higher_low = technical.get("higher_low", {})
     checks = [
-        _check("Strong positive Spot", bool(row.s_strong_buy) if m.spot_imbalance_4h is not None else None, f"S={m.spot_imbalance_4h}; rank={row.s_rank_desc}", "S>0 and top 15%"),
+        _check("Strong positive Spot", _strong_spot_confirmation(row, stats, 1), f"S={m.spot_imbalance_4h}; rank={row.s_rank_desc}", "S>0 and top 15%"),
         _check("F range", _between(m.futures_imbalance_4h, -10.0, 2.0), f"{m.futures_imbalance_4h}", "-10..+2"),
         _check("OI 4H range", _between(m.oi_chg4h_pct, -2.0, 1.0), f"{m.oi_chg4h_pct}%", "-2%..+1%"),
         _check("Price change 24H", _between(m.chg24_pct, -4.0, 6.0), f"{m.chg24_pct}%", "-4%..+6%"),
@@ -291,7 +314,7 @@ def evaluate_scenarios(
         _check("OI 4H cap", _le(m.oi_chg4h_pct, 0.5), f"{m.oi_chg4h_pct}%", "<= +0.5%"),
         _check("Short liquidations significant", _ge(m.liq_short24_usd, short_liq_min) if short_liq_min > 0 else None, f"${m.liq_short24_usd:,.0f}" if m.liq_short24_usd is not None else "n/a", f">= ${short_liq_min:,.0f}" if short_liq_min > 0 else "UNDEFINED: configure a USD threshold"),
         _check("Spot not below -3", _ge(m.spot_imbalance_4h, -3.0), str(m.spot_imbalance_4h), ">= -3"),
-        _check("No vertical pump", None if m.chg24_pct is None or m.vol_mktcap_ratio is None else not (m.chg24_pct > 12.0 or m.vol_mktcap_ratio > 2.0), f"price24={m.chg24_pct}%; VOL24H/MktCap={m.vol_mktcap_ratio}", "price24 <= +12% and VOL24H/MktCap <= 2"),
+        _check("No vertical pump", False if ((m.chg24_pct is not None and m.chg24_pct > 12.0) or (m.vol_mktcap_ratio is not None and m.vol_mktcap_ratio > 2.0)) else (None if m.chg24_pct is None or m.vol_mktcap_ratio is None else True), f"price24={m.chg24_pct}%; VOL24H/MktCap={m.vol_mktcap_ratio}", "price24 <= +12% and VOL24H/MktCap <= 2"),
         _check("Quality flags", no_flags, ", ".join(row.quality_flags) or "none", "none"),
     ]
     if all(c.passed is True for c in trigger_checks):
@@ -323,7 +346,7 @@ def evaluate_scenarios(
         _check("OI 24H", _le(m.oi_chg24_pct, -5.0), f"{m.oi_chg24_pct}%", "<= -5%"),
         _check("Price 24H", _le(m.chg24_pct, -4.0), f"{m.chg24_pct}%", "<= -4%"),
         _check("Spot positive", _gt(m.spot_imbalance_4h), str(m.spot_imbalance_4h), "> 0"),
-        _check("F not below universe median", None if m.futures_imbalance_4h is None or stats.median_f is None else m.futures_imbalance_4h >= stats.median_f, f"{m.futures_imbalance_4h} vs median {stats.median_f}", "F >= median F"),
+        _check("F not below universe median", None if m.futures_imbalance_4h is None or stats.median_f_lower is None or stats.median_f_upper is None else True if m.futures_imbalance_4h >= stats.median_f_upper else False if m.futures_imbalance_4h < stats.median_f_lower else None, f"{m.futures_imbalance_4h} vs median bounds [{stats.median_f_lower}, {stats.median_f_upper}]", "F >= full-population median F"),
         _check(
             "Long liquidations material",
             _liquidation_side_is_material(m.liq_long24_usd, m.oi_usd, t),
@@ -343,9 +366,7 @@ def evaluate_scenarios(
     out.append(_result(row, "LONG D — Post-Long-Flush Reversal", "LONG", checks, status, reason, {"higher_low": higher_low, "liq_coverage_of_oi_drop_pct": row.liquidation_coverage_of_oi_drop_pct}))
 
     # SHORT A — Trend Continuation
-    flow_ok = None
-    if m.futures_imbalance_4h is not None and m.spot_imbalance_4h is not None:
-        flow_ok = bool(m.futures_imbalance_4h < 0 and m.spot_imbalance_4h < 0 and (row.f_strong_sell or row.s_strong_sell))
+    flow_ok = _strong_flow_confirmation(row, stats, -1)
     cascade = _is_cascade(row, t)
     checks = [
         _check("F/S negative; at least one strong", flow_ok, f"F={m.futures_imbalance_4h}; S={m.spot_imbalance_4h}; strong_F={row.f_strong_sell}; strong_S={row.s_strong_sell}", "F<0 and S<0 and (F or S in bottom 15%)"),
@@ -368,7 +389,7 @@ def evaluate_scenarios(
 
     # SHORT B — Spot Distribution
     checks = [
-        _check("Strong negative Spot", bool(row.s_strong_sell) if m.spot_imbalance_4h is not None else None, f"S={m.spot_imbalance_4h}; rank={row.s_rank_desc}", "S<0 and bottom 15%"),
+        _check("Strong negative Spot", _strong_spot_confirmation(row, stats, -1), f"S={m.spot_imbalance_4h}; rank={row.s_rank_desc}", "S<0 and bottom 15%"),
         _check("F range", _between(m.futures_imbalance_4h, -2.0, 10.0), str(m.futures_imbalance_4h), "-2..+10"),
         _check("OI 4H range", _between(m.oi_chg4h_pct, -1.0, 1.5), f"{m.oi_chg4h_pct}%", "-1%..+1.5%"),
         _check("Price change 24H", _ge(m.chg24_pct, 2.0), f"{m.chg24_pct}%", ">= +2%"),
@@ -418,11 +439,10 @@ def evaluate_scenarios(
     coverage = row.liquidation_coverage_of_oi_drop_pct
     min_oi_drop_usd = max(0.0, float(t.get("oi_24h_min_drop_usd_for_liq_coverage", 1_000_000.0)))
     min_oi_drop_pct = float(t.get("oi_24h_min_drop_pct_for_short_d", -1.0))
-    material_oi_decline = (
-        m.oi_chg24_usd is not None and m.oi_chg24_usd <= -min_oi_drop_usd
-    ) or (
-        m.oi_chg24_pct is not None and m.oi_chg24_pct <= min_oi_drop_pct
-    )
+    oi_usd_material = None if m.oi_chg24_usd is None else m.oi_chg24_usd <= -min_oi_drop_usd
+    oi_pct_material = None if m.oi_chg24_pct is None else m.oi_chg24_pct <= min_oi_drop_pct
+    material_oi_decline = (True if True in (oi_usd_material,oi_pct_material)
+                           else None if None in (oi_usd_material,oi_pct_material) else False)
     checks = [
         _check("Long liquidation share", _ge(row.long_liq_share, 0.80), f"{row.long_liq_share:.2%}" if row.long_liq_share is not None else "n/a", ">= 80%"),
         _check("OI 24H negative", _lt(m.oi_chg24_pct), f"{m.oi_chg24_pct}%", "< 0%"),
@@ -559,7 +579,7 @@ def evaluate_scenarios(
         _check("Quality flags", no_flags, ", ".join(row.quality_flags) or "none", "none"),
     ]
     non_chart_checks_pass = all(
-        check.passed is True for check in checks if check.name != "Breakout failed on 1H"
+        check.passed is True for check in checks if check.name not in {"Breakout failed on 1H","Quality flags"}
     )
     if non_chart_checks_pass and failed_breakout is True and no_flags:
         status, reason = "CONFIRMED_SIGNAL", "Three distinct snapshots, material short liquidations, non-bearish saved flow and 1H failed-breakout structure align"

@@ -13,11 +13,13 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .models import MarketRow
-from .observation import reconcile
+from .state_schema import ensure_state_schema
+from .observation import (reconcile, candidate_paths, candidate_identity, hourly_name,
+                          validate_partition, MAX_CANDIDATE_BYTES)
 
 log = logging.getLogger(__name__)
 
-_NOTIFICATION_LIFECYCLE_STATES = {"ACTIVE", "CANCELLED", "CANCELED", "REVERSED"}
+_NOTIFICATION_LIFECYCLE_STATES = {"ACTIVE", "CANCELLED", "REVERSED"}
 _NOTIFICATION_QUERY_STATES = _NOTIFICATION_LIFECYCLE_STATES | {"SENT"}
 
 
@@ -33,8 +35,9 @@ class Store:
 
     def __init__(self, data_dir: Path, *, create_files: bool = True) -> None:
         self.data_dir = Path(data_dir)
+        ensure_state_schema(self.data_dir,create=create_files)
         if create_files:
-            self.data_dir.mkdir(parents=True, exist_ok=True)
+            self.data_dir.mkdir(parents=True,exist_ok=True)
         self.snapshots_path = self.data_dir / "snapshots.jsonl"
         self.market_rows_path = self.data_dir / "market_rows.jsonl"
         self.notifications_path = self.data_dir / "notifications.jsonl"
@@ -45,6 +48,7 @@ class Store:
         self.signal_outcomes_dir = self.data_dir / "signal_outcomes"
         self.universe_candles_1h_dir = self.data_dir / "universe_candles_1h"
         self.pre_send_rejections_dir = self.data_dir / "pre_send_rejections"
+        self.decision_attempts_dir = self.data_dir / "decision_attempts"
         if create_files:
             for path in self.paths:
                 path.touch(exist_ok=True)
@@ -59,6 +63,7 @@ class Store:
         self._signal_outcomes_cache: list[dict[str, Any]] | None = None
         self._universe_candle_keys: set[tuple[str, int]] | None = None
         self._pre_send_rejection_keys: set[tuple[Any, ...]] | None = None
+        self._decision_attempt_keys: set[str] | None = None
 
     @property
     def paths(self) -> tuple[Path, Path, Path, Path]:
@@ -217,29 +222,14 @@ class Store:
         return directory / f"{stamp:%Y-%m}.jsonl"
 
     @classmethod
-    def _daily_jsonl_path(cls, directory: Path, timestamp: Any) -> Path:
-        """Return a UTC-day partition for candidate-observation telemetry."""
-        stamp = cls._as_utc_datetime(timestamp)
-        return directory / f"{stamp:%Y-%m-%d}.jsonl"
+    def _hourly_jsonl_path(cls, directory: Path, timestamp: Any) -> Path:
+        """Return the deterministic UTC-hour partition for new telemetry."""
+        return directory / hourly_name(cls._as_utc_datetime(timestamp))
 
     @staticmethod
-    def _daily_files(directory: Path) -> list[Path]:
-        """List candidate-observation daily files and reject every other JSONL name."""
-        if not directory.exists():
-            return []
-        files = sorted(path for path in directory.iterdir() if path.is_file() and path.suffix == ".jsonl")
-        invalid = [path.name for path in files if not re.fullmatch(r"\d{4}-\d{2}-\d{2}\.jsonl", path.name)]
-        if invalid:
-            raise ValueError(
-                "candidate_observations accepts only UTC daily YYYY-MM-DD.jsonl files; "
-                f"unexpected file(s): {', '.join(invalid)}"
-            )
-        for path in files:
-            try:
-                datetime.strptime(path.stem, "%Y-%m-%d")
-            except ValueError as exc:
-                raise ValueError(f"Invalid candidate-observation daily filename: {path.name}") from exc
-        return files
+    def _hourly_files(directory: Path) -> list[Path]:
+        """Accept exclusively UTC hourly journals; reject any other JSONL."""
+        return candidate_paths(directory)
 
     @staticmethod
     def _monthly_files(directory: Path) -> list[Path]:
@@ -256,6 +246,15 @@ class Store:
         for path in cls._monthly_files(directory):
             records.extend(cls._read_jsonl_strict(path))
         return records
+
+    @classmethod
+    def _read_hourly_jsonl(cls,directory:Path,*,timestamp_field:str) -> list[dict[str,Any]]:
+        result=[]
+        for path in cls._hourly_files(directory):
+            for record in cls._read_jsonl_strict(path):
+                validate_partition(path.name,cls._as_utc_datetime(record[timestamp_field]))
+                result.append(record)
+        return result
 
     @staticmethod
     def _signal_evaluation_key(record: dict[str, Any]) -> tuple[Any, ...]:
@@ -739,7 +738,9 @@ class Store:
         except (TypeError, ValueError):
             return False
         lifecycle_state = str(item.get("event_state") or "").upper()
-        if lifecycle_state in {"ACTIVE", "CANCELLED", "CANCELED", "REVERSED"}:
+        if lifecycle_state == "CANCELED" or "chat_id" in item:
+            return False
+        if lifecycle_state in {"ACTIVE", "CANCELLED", "REVERSED"}:
             if not isinstance(item.get("event_group"), str) or not item["event_group"].strip():
                 return False
             if not isinstance(item.get("fingerprint"), str) or not item["fingerprint"].strip():
@@ -766,10 +767,10 @@ class Store:
         """Read current-schema notification records once per unchanged file state."""
         signature = self._notification_file_signature()
         if self._notification_cache is None or signature != self._notification_cache_signature:
-            self._notification_cache = [
-                item for item in self._read_jsonl_strict(self.notifications_path)
-                if self._is_current_notification_record(item)
-            ]
+            records = self._read_jsonl_strict(self.notifications_path)
+            if any(not self._is_current_notification_record(item) for item in records):
+                raise ValueError("Invalid notification schema; state untouched")
+            self._notification_cache = records
             self._notification_cache_signature = signature
         return self._notification_cache
 
@@ -863,7 +864,7 @@ class Store:
 
         close_times: list[int] = []
         for item in latest_by_group.values():
-            if str(item.get("event_state") or "").upper() not in {"CANCELLED", "CANCELED"}:
+            if str(item.get("event_state") or "").upper() not in {"CANCELLED"}:
                 continue
             parts = str(item.get("event_key") or "").rsplit("|", 1)
             if len(parts) != 2:
@@ -949,7 +950,9 @@ class Store:
             raise ValueError(f"Unsupported delivery_status: {delivery_status}")
 
         normalized_state = str(event_state).upper() if event_state is not None else None
-        if normalized_state in {"ACTIVE", "CANCELLED", "CANCELED", "REVERSED"}:
+        if normalized_state == "CANCELED":
+            raise ValueError("Unsupported notification state; use CANCELLED")
+        if normalized_state in {"ACTIVE", "CANCELLED", "REVERSED"}:
             if not isinstance(event_group, str) or not event_group.strip():
                 raise ValueError(f"event_group is required for {normalized_state} notifications")
             if not isinstance(fingerprint, str) or not fingerprint.strip():
@@ -1055,6 +1058,8 @@ class Store:
             })
         if outcome_as_of_1h_open_time_ms is not None:
             record["outcome_as_of_1h_open_time_ms"] = int(outcome_as_of_1h_open_time_ms)
+        # Never append to an unreadable or incompatible notification journal.
+        self._current_notification_records()
         cache_was_current = (
             self._notification_cache is not None
             and self._notification_cache_signature == self._notification_file_signature()
@@ -1148,7 +1153,7 @@ class Store:
                 }),
             })
         elif (
-            normalized_state in {"CANCELLED", "CANCELED", "REVERSED"}
+            normalized_state in {"CANCELLED", "REVERSED"}
             and normalized_status in {"SENT", "UNKNOWN"}
             and related_event_keys
             and outcome_as_of_1h_open_time_ms is not None
@@ -1229,6 +1234,28 @@ class Store:
         self._signal_evaluation_keys.add(key)
         return True
 
+    def record_decision_attempt(self, record: dict[str, Any]) -> bool:
+        """Immutable audit record for each evaluated delivery attempt."""
+        required=("decision_id","attempted_at","contract_type","event_key","recipient_key","decision_status")
+        if any(not record.get(field) for field in required):
+            raise ValueError("Decision attempt is missing required identity")
+        normalized=dict(record)
+        stamp=self._as_utc_datetime(normalized["attempted_at"])
+        normalized["attempted_at"]=stamp.isoformat()
+        normalized["record_type"]="decision_attempt"
+        key=str(normalized["decision_id"])
+        if self._decision_attempt_keys is None:
+            self._decision_attempt_keys={str(item.get("decision_id")) for item in self._read_hourly_jsonl(self.decision_attempts_dir,timestamp_field="attempted_at")}
+        if key in self._decision_attempt_keys:
+            return False
+        path=self._hourly_jsonl_path(self.decision_attempts_dir,stamp)
+        size=len(json.dumps(self._json_safe(normalized),ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False).encode())+1
+        if size+(path.stat().st_size if path.exists() else 0)>MAX_CANDIDATE_BYTES:
+            raise ValueError("Decision attempt partition exceeds safe Git size")
+        self._append_jsonl(path,normalized)
+        self._decision_attempt_keys.add(key)
+        return True
+
     @staticmethod
     def _pre_send_rejection_key(record: dict[str, Any]) -> tuple[Any, ...]:
         return (
@@ -1237,10 +1264,11 @@ class Store:
             str(record.get("recipient_key") or ""),
             str(record.get("reason") or "").upper(),
             record.get("last_closed_1h_open_time_ms"),
+            record.get("rejected_at"),
         )
 
     def record_pre_send_rejection(self, record: dict[str, Any]) -> bool:
-        """Append one pre-send rejection per event/recipient/reason/closed candle."""
+        """Append each actual rejected attempt; exact repeated records deduplicate."""
         required = (
             "contract_type", "event_key", "recipient_key", "reason",
             "last_closed_1h_open_time_ms", "rejected_at",
@@ -1262,19 +1290,26 @@ class Store:
         if self._pre_send_rejection_keys is None:
             self._pre_send_rejection_keys = {
                 self._pre_send_rejection_key(item)
-                for item in self._read_monthly_jsonl(self.pre_send_rejections_dir)
+                for item in self._read_hourly_jsonl(self.pre_send_rejections_dir,timestamp_field="rejected_at")
             }
         if key in self._pre_send_rejection_keys:
             return False
-        path = self._monthly_jsonl_path(self.pre_send_rejections_dir, stamp)
+        # Full evidence lives in decision_attempts; retain a compact replay
+        # summary and pointer rather than duplicating the full market/checks.
+        for field in ("source_market","evaluated_market","scenario_checks","flow_rank_certainty","guard_checks"):
+            normalized.pop(field,None)
+        path = self._hourly_jsonl_path(self.pre_send_rejections_dir,stamp)
+        size=len(json.dumps(self._json_safe(normalized),ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False).encode())+1
+        if size+(path.stat().st_size if path.exists() else 0)>MAX_CANDIDATE_BYTES:
+            raise ValueError("Rejection partition exceeds safe Git size")
         self._append_jsonl(path, normalized)
         self._pre_send_rejection_keys.add(key)
         return True
 
     def pre_send_rejections(self) -> list[dict[str, Any]]:
-        return self._read_monthly_jsonl(self.pre_send_rejections_dir)
+        return self._read_hourly_jsonl(self.pre_send_rejections_dir,timestamp_field="rejected_at")
 
-    def record_candidate_observation(self, record: dict[str, Any], *, replace_base: bool = False) -> Path:
+    def record_candidate_observation(self, record: dict[str, Any]) -> Path:
         """Persist one successful poll's 5-minute candidate/filters observation.
 
         This journal is deliberately separate from 4H strategy history: repeated
@@ -1302,23 +1337,35 @@ class Store:
         normalized["fetched_at"] = stamp.isoformat()
         normalized.setdefault("record_type", "candidate_observation")
         normalized.setdefault("schema_version", 1)
-        # Enforce the no-legacy rule on the write path as well as retention/merge.
-        self._daily_files(self.candidate_observations_dir)
-        path = self._daily_jsonl_path(self.candidate_observations_dir, stamp)
-        if path.exists():
-            records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-            matches = [i for i, row in enumerate(records) if row.get("fetched_at") == normalized["fetched_at"] and row.get("contract_type") == normalized["contract_type"]]
-            if len(matches) > 1:
-                raise ValueError("Duplicate candidate observation identity")
-            if matches:
-                i = matches[0]
-                selected = reconcile(records[i], normalized)
-                if selected != records[i]:
-                    records[i] = selected
-                    self._rewrite_jsonl(path, records)
-                return path
-        self._append_jsonl(path, normalized)
+        # Identity belongs to exactly one deterministic UTC-hour file.
+        self._hourly_files(self.candidate_observations_dir)
+        path = self._hourly_jsonl_path(self.candidate_observations_dir, stamp)
+        key = candidate_identity(normalized)
+        records = self._read_jsonl_strict(path)
+        matches = []
+        for i, row in enumerate(records):
+            validate_partition(path.name, row["fetched_at"])
+            if candidate_identity(row) == key:
+                matches.append(i)
+        if len(matches) > 1:
+            raise ValueError("Duplicate candidate observation identity")
+        if matches:
+            i = matches[0]
+            selected = reconcile(records[i], normalized)
+            if selected != records[i]:
+                records[i] = selected
+                self._bounded_candidate_rewrite(path, records)
+            return path
+        self._bounded_candidate_rewrite(path, [*records, normalized])
         return path
+
+    def _bounded_candidate_rewrite(self, path: Path, records: list[dict[str, Any]]) -> None:
+        size = sum(len(json.dumps(Store._json_safe(record), ensure_ascii=False,
+                                  sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")) + 1
+                   for record in records)
+        if size > MAX_CANDIDATE_BYTES:
+            raise ValueError(f"Candidate observation partition exceeds {MAX_CANDIDATE_BYTES} bytes: {path.name}")
+        self._rewrite_jsonl(path, records)
 
     def record_signal_outcome(self, record: dict[str, Any]) -> bool:
         """Append an outcome event once per signal/event/horizon/model/1H candle."""
@@ -1430,6 +1477,41 @@ class Store:
             active.append(dict(item))
         return active
 
+    def pending_terminal_progress(self, *, recipient_keys: list[str], contract_type: str | None = None) -> list[dict[str,Any]]:
+        """Recover terminal progress from durable lifecycle, independent of Telegram delivery."""
+        if not recipient_keys:
+            return []
+        allowed=set(recipient_keys)
+        expected=str(contract_type).upper() if contract_type else None
+        originals={}
+        targets={}
+        active={(r["contract_type"],r["event_key"]) for r in self.active_notification_states(recipient_keys=recipient_keys,contract_type=contract_type)}
+        for r in self._current_notification_records():
+            if r.get("recipient_key") not in allowed or (expected and r.get("contract_type")!=expected):
+                continue
+            if r.get("delivery_status") not in {"SENT","UNKNOWN"}: continue
+            if r.get("event_state")=="ACTIVE" and isinstance(r.get("signal_opened_at_ms"),int) and r.get("entry_reference") is not None:
+                originals.setdefault((r["contract_type"],r["event_key"]),r)
+            if r.get("event_state") in {"CANCELLED","REVERSED"} and isinstance(r.get("outcome_as_of_1h_open_time_ms"),int):
+                for event_key in r.get("related_event_keys") or []:
+                    key=(r["contract_type"],event_key)
+                    targets[key]=max(targets.get(key,0),r["outcome_as_of_1h_open_time_ms"])
+        # One cursor per analytical signal (not per Telegram recipient).
+        cursors={}
+        for r in self.signal_outcomes():
+            if r.get("outcome_event")=="SIGNAL_PROGRESS":
+                signal=r.get("signal_id")
+                cursors[signal]=max(cursors.get(signal,0),int(r.get("as_of_1h_open_time_ms") or 0))
+        pending=[]
+        for key,target in targets.items():
+            original=originals.get(key)
+            if not original or key in active: continue
+            if target < (original["signal_opened_at_ms"]//3600000)*3600000: continue
+            signal=hashlib.sha256(f"{key[0]}|{key[1]}".encode()).hexdigest()
+            if cursors.get(signal,0)<target:
+                pending.append({**original,"progress_terminal_as_of_1h_open_time_ms":target})
+        return pending
+
     def start_run(self) -> str:
         run_id = uuid.uuid4().hex
         self._append_jsonl(self.runs_path, {
@@ -1519,6 +1601,8 @@ class Store:
         pre_send_rejections_retention_days: int = 90,
     ) -> dict[str, int]:
         """Compact expired JSONL history without changing retained observations."""
+        # Validate critical lifecycle state before any retention rewrite.
+        raw_notifications = self._current_notification_records()
         now = datetime.now(timezone.utc)
         snapshot_cutoff = now - timedelta(days=max(9, snapshot_retention_days))
         run_cutoff = now - timedelta(days=max(1, run_retention_days))
@@ -1566,10 +1650,7 @@ class Store:
         if deleted_runs:
             self._rewrite_jsonl(self.runs_path, kept_runs)
 
-        raw_notifications = self._read_jsonl_strict(self.notifications_path)
-        notifications = [
-            item for item in raw_notifications if self._is_current_notification_record(item)
-        ]
+        notifications = raw_notifications
 
         # Protect the newest active lifecycle record for every exact
         # scenario-recipient-contract tuple. No inferred recipient or contract
@@ -1661,9 +1742,7 @@ class Store:
         deleted_notifications = len(raw_notifications) - len(kept_notifications)
         if deleted_notifications:
             self._rewrite_jsonl(self.notifications_path, kept_notifications)
-        self._notification_cache = [
-            item for item in kept_notifications if self._is_current_notification_record(item)
-        ]
+        self._notification_cache = kept_notifications
         self._notification_cache_signature = self._notification_file_signature()
 
         def prune_stream(method, directory, **kwargs):
@@ -1684,7 +1763,9 @@ class Store:
             cutoff=now - timedelta(days=max(1, signal_outcome_retention_days)),
             preserve_signal_ids=active_signal_ids,
         )
-        deleted_candidate_observations = prune_stream(self._prune_daily_records,
+        deleted_decisions = prune_stream(self._prune_hourly_records, self.decision_attempts_dir,
+            timestamp_field="attempted_at", cutoff=now-timedelta(days=max(1,candidate_observation_retention_days)))
+        deleted_candidate_observations = prune_stream(self._prune_hourly_records,
             self.candidate_observations_dir, timestamp_field="fetched_at",
             cutoff=now - timedelta(days=max(1, candidate_observation_retention_days)),
         )
@@ -1692,7 +1773,7 @@ class Store:
             self.universe_candles_1h_dir, timestamp_field="open_time_ms",
             cutoff=now - timedelta(days=max(1, universe_candles_retention_days)),
         )
-        deleted_pre_send_rejections = prune_stream(self._prune_monthly_records,
+        deleted_pre_send_rejections = prune_stream(self._prune_hourly_records,
             self.pre_send_rejections_dir, timestamp_field="rejected_at",
             cutoff=now - timedelta(days=max(1, pre_send_rejections_retention_days)),
         )
@@ -1701,6 +1782,7 @@ class Store:
         self._signal_outcomes_cache = None
         self._universe_candle_keys = None
         self._pre_send_rejection_keys = None
+        self._decision_attempt_keys = None
 
         if isolate_analytics:
             cutoff = now - timedelta(days=max(1, signal_outcome_retention_days))
@@ -1718,16 +1800,17 @@ class Store:
             "signal_evaluations_deleted": deleted_evaluations,
             "signal_outcomes_deleted": deleted_outcomes,
             "candidate_observations_deleted": deleted_candidate_observations,
+            "decision_attempts_deleted": deleted_decisions,
             "universe_candles_1h_deleted": deleted_universe_candles,
             "pre_send_rejections_deleted": deleted_pre_send_rejections,
         }
 
-    def _prune_daily_records(
+    def _prune_hourly_records(
         self, directory: Path, *, timestamp_field: str, cutoff: datetime,
     ) -> int:
-        """Prune daily candidate-observation records; reject non-daily state."""
+        """Prune UTC hourly candidate-observation records."""
         deleted = 0
-        for path in self._daily_files(directory):
+        for path in self._hourly_files(directory):
             records = self._read_jsonl_strict(path)
             kept: list[dict[str, Any]] = []
             for item in records:
@@ -1737,11 +1820,7 @@ class Store:
                     # Preserve malformed telemetry for explicit investigation.
                     kept.append(item)
                     continue
-                if stamp.strftime("%Y-%m-%d") != path.stem:
-                    raise ValueError(
-                        f"Candidate observation timestamp does not match UTC file date: "
-                        f"{path.name} contains {stamp.isoformat()}"
-                    )
+                validate_partition(path.name, stamp)
                 if stamp >= cutoff:
                     kept.append(item)
                 else:

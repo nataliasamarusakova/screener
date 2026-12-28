@@ -45,6 +45,7 @@ class ScrapeResult:
     missing_columns: list[str]
     source_url: str
     missing_required_columns: list[str] = field(default_factory=list)
+    sample_started_at: datetime | None = None
 
 
 def parse_number(value: Any) -> float | None:
@@ -174,6 +175,8 @@ def _build_header_map(table: Any) -> tuple[dict[str, int], list[str], list[int],
     ths = header_row.find_all("th", recursive=False)
     if not ths:
         raise CoinalyzeError("Не найдена строка заголовков thead/th.")
+    if any(str(th.get("colspan", "1")) != "1" or str(th.get("rowspan", "1")) != "1" for th in ths):
+        raise CoinalyzeError("Ambiguous Coinalyze label-row spans; refusing positional parsing")
     headers = [_header_text(th) for th in ths]
     normalized = [normalize_header(x) for x in headers]
     index: dict[str, int] = {}
@@ -317,6 +320,10 @@ def parse_table(html: str) -> tuple[list[MarketRow], list[str], list[str], list[
         cells = tr.find_all(["th", "td"], recursive=False)
         if not symbol or not cells:
             raise CoinalyzeError(f"Invalid Coinalyze row {row_idx}: missing symbol or cells; refusing partial universe")
+        if len(cells) != len(headers) or any(
+            str(cell.get("colspan", "1")) != "1" or str(cell.get("rowspan", "1")) != "1" for cell in cells
+        ):
+            raise CoinalyzeError(f"Ambiguous Coinalyze row {row_idx}: {len(cells)} cells for {len(headers)} headers; refusing shifted values")
         if not _is_safe_coinalyze_symbol(symbol):
             raise CoinalyzeError(
                 f"Invalid Coinalyze symbol {symbol!r} on row {row_idx}; refusing unsafe event identity"
@@ -368,10 +375,10 @@ def parse_table(html: str) -> tuple[list[MarketRow], list[str], list[str], list[
             oi_chg24_usd=oi24_usd,
             oi_chg4h_pct=oi4h_pct,
             oi_chg4h_usd=oi4h_usd,
-            oi_share_pct=_value(cells, index, "oi_share_pct"),
-            oi_vol_ratio=_value(cells, index, "oi_vol_ratio"),
-            oi_mktcap_ratio=_value(cells, index, "oi_mktcap_ratio"),
-            vol_mktcap_ratio=_value(cells, index, "vol_mktcap_ratio"),
+            oi_share_pct=_validated_market_value(cells, index, "oi_share_pct", minimum=0.0, invalid_fields=invalid_market_fields, symbol=symbol),
+            oi_vol_ratio=_validated_market_value(cells, index, "oi_vol_ratio", minimum=0.0, invalid_fields=invalid_market_fields, symbol=symbol),
+            oi_mktcap_ratio=_validated_market_value(cells, index, "oi_mktcap_ratio", minimum=0.0, invalid_fields=invalid_market_fields, symbol=symbol),
+            vol_mktcap_ratio=_validated_market_value(cells, index, "vol_mktcap_ratio", minimum=0.0, invalid_fields=invalid_market_fields, symbol=symbol),
             fr_avg_pct=_value(cells, index, "fr_avg_pct"),
             pfr_avg_pct=_value(cells, index, "pfr_avg_pct"),
             fr_oiw_pct=_value(cells, index, "fr_oiw_pct"),
@@ -388,20 +395,20 @@ def parse_table(html: str) -> tuple[list[MarketRow], list[str], list[str], list[
                 cells, index, "liq_long24_usd", minimum=0.0,
                 invalid_fields=invalid_market_fields, symbol=symbol,
             ),
-            liq_vol_ratio=_value(cells, index, "liq_vol_ratio"),
-            liq_oi_ratio=_value(cells, index, "liq_oi_ratio"),
+            liq_vol_ratio=_validated_market_value(cells, index, "liq_vol_ratio", minimum=0.0, invalid_fields=invalid_market_fields, symbol=symbol),
+            liq_oi_ratio=_validated_market_value(cells, index, "liq_oi_ratio", minimum=0.0, invalid_fields=invalid_market_fields, symbol=symbol),
             ls_ratio_1h=_validated_market_value(
                 cells, index, "ls_ratio_1h", minimum=0.0,
                 invalid_fields=invalid_market_fields, symbol=symbol,
             ),
-            long_accounts_1h_pct=_value(cells, index, "long_accounts_1h_pct"),
-            short_accounts_1h_pct=_value(cells, index, "short_accounts_1h_pct"),
+            long_accounts_1h_pct=_validated_market_value(cells, index, "long_accounts_1h_pct", minimum=0.0, maximum=100.0, invalid_fields=invalid_market_fields, symbol=symbol),
+            short_accounts_1h_pct=_validated_market_value(cells, index, "short_accounts_1h_pct", minimum=0.0, maximum=100.0, invalid_fields=invalid_market_fields, symbol=symbol),
             ls_ratio_1d=_validated_market_value(
                 cells, index, "ls_ratio_1d", minimum=0.0,
                 invalid_fields=invalid_market_fields, symbol=symbol,
             ),
-            long_accounts_1d_pct=_value(cells, index, "long_accounts_1d_pct"),
-            short_accounts_1d_pct=_value(cells, index, "short_accounts_1d_pct"),
+            long_accounts_1d_pct=_validated_market_value(cells, index, "long_accounts_1d_pct", minimum=0.0, maximum=100.0, invalid_fields=invalid_market_fields, symbol=symbol),
+            short_accounts_1d_pct=_validated_market_value(cells, index, "short_accounts_1d_pct", minimum=0.0, maximum=100.0, invalid_fields=invalid_market_fields, symbol=symbol),
             futures_imbalance_4h=_validated_market_value(
                 cells, index, "futures_imbalance_4h", minimum=-100.0, maximum=100.0,
                 invalid_fields=invalid_market_fields, symbol=symbol,
@@ -419,8 +426,24 @@ def parse_table(html: str) -> tuple[list[MarketRow], list[str], list[str], list[
                 "price_raw": price_raw,
                 "price_rounded_or_invalid_zero": price_unavailable,
                 "invalid_market_fields": invalid_market_fields,
+                "flow_cells": {
+                    field: ("MISSING_COLUMN" if field not in index else
+                            "MISSING_CELL" if index[field] >= len(cells) else
+                            "EMPTY_OR_NA" if not (_cell_text(cells, index[field]) or "").strip()
+                             or (_cell_text(cells, index[field]) or "").strip().lower() in
+                                 {"n/a", "na", "nan", "none", "null", "-", "—", "–", "−"}
+                            else "UNPARSEABLE" if _value(cells, index, field) is None
+                            else "OUT_OF_RANGE" if field in invalid_market_fields
+                            else "AVAILABLE")
+                    for field in ("futures_imbalance_4h", "spot_imbalance_4h")
+                },
             },
         )
+        for field in ("chg24_pct", "oi_chg24_pct", "oi_chg4h_pct"):
+            value = getattr(row, field)
+            if value is not None and value < -100:
+                invalid_market_fields.append(field)
+                setattr(row, field, None)
         # Hard data integrity checks: malformed values do not silently enter ranks.
         if price_unavailable:
             log.warning("%s: displayed price is non-positive/rounded; keep row with unknown numeric price", symbol)
@@ -1236,6 +1259,7 @@ def fetch_table(
     retry_backoff_sec: float = 5.0,
 ) -> ScrapeResult:
     """Fetch the paginated Perpetual table using the saved URL and GitHub Secrets cookies."""
+    sample_started_at = datetime.now(timezone.utc)
     parsed_url = urlparse(url)
     query = parse_qs(parsed_url.query)
     if parsed_url.scheme != "https" or parsed_url.netloc.lower() not in {"coinalyze.net", "www.coinalyze.net"}:
@@ -1310,9 +1334,11 @@ def fetch_table(
             )
             page = session_ref["page"]
             context = session_ref["context"]
-            # The user-provided saved URL explicitly selects contract_type=perpetual.
-            contract_type = detect_contract_type(first_html, url)
+            # Browser actual address and rendered tab, not merely requested URL.
+            actual_first_url = str(getattr(page, "url", "") or "")
+            contract_type = detect_contract_type(first_html, actual_first_url)
             html_pages: list[str] = [first_html]
+            actual_page_urls = [actual_first_url]
             current_html = first_html
             current_url = url
             visited_pages = {_canonical_page_url(url)}
@@ -1356,6 +1382,7 @@ def fetch_table(
                     current_url = next_url
                     visited_pages.add(canonical_next)
                     html_pages.append(current_html)
+                    actual_page_urls.append(str(getattr(page, "url", "") or ""))
                     log.info("Coinalyze page %d URL loaded", page_number)
 
             while len(html_pages) < max_pages:
@@ -1383,6 +1410,7 @@ def fetch_table(
                     current_url = next_url
                     visited_pages.add(canonical_next)
                     html_pages.append(current_html)
+                    actual_page_urls.append(str(getattr(page, "url", "") or ""))
                     continue
 
                 # Fallback for JavaScript pagination without a usable href.
@@ -1398,6 +1426,7 @@ def fetch_table(
                 current_html = page.content()
                 current_url = str(getattr(page, "url", current_url) or current_url)
                 html_pages.append(current_html)
+                actual_page_urls.append(str(getattr(page, "url", "") or ""))
 
             if len(html_pages) == max_pages:
                 next_url = _pagination_next_url(current_html, current_url)
@@ -1410,6 +1439,9 @@ def fetch_table(
                     )
 
             for page_no, html in enumerate(html_pages, start=1):
+                page_contract = detect_contract_type(html, actual_page_urls[page_no-1])
+                if page_contract != contract_type:
+                    raise IncompleteUniverseError(f"Coinalyze contract view differs on page {page_no}; refusing mixed universe")
                 page_rows, page_headers, page_missing, page_missing_required = parse_table(html)
                 if headers and page_headers != headers:
                     raise IncompleteUniverseError(f"Coinalyze table schema changed between pages (page {page_no}); refusing mixed-schema universe")
@@ -1463,4 +1495,5 @@ def fetch_table(
         missing_columns=missing_columns,
         source_url=url,
         missing_required_columns=missing_required,
+        sample_started_at=sample_started_at,
     )

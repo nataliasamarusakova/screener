@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import math
 import statistics
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, replace, field
 from typing import Any
+from bisect import bisect_left, bisect_right
 
 from .models import MarketRow, MarketStats
 
@@ -31,6 +32,7 @@ class EnrichedRow:
     s_strong_sell: bool
     quality_flags: list[str]
     diagnostic_notes: list[str]
+    flow_rank_certainty: dict[str, Any] = field(default_factory=dict)
 
     @property
     def symbol(self) -> str:
@@ -84,6 +86,41 @@ def _rank_cutoffs(rows: list[MarketRow], attr: str, tail_count: int) -> tuple[fl
     return values[tail_count - 1], values[-tail_count]
 
 
+def _flow_rank_bounds(value, sorted_known, population, tail_count, min_known, *, clean):
+    """Bounds on membership under every completion of unknown clean flows.
+
+    Strictly better counts keep the existing inclusive tie cutoff. Missing
+    values can all outrank the candidate, or none can; no guessed ranks.
+    """
+    known = len(sorted_known)
+    missing = population - known
+    base = {"clean_population": population, "known": known,
+            "missing": missing, "tail_count": tail_count,
+            "min_known": min_known, "buy": None, "sell": None}
+    if not clean:
+        return {**base, "buy": False, "sell": False}
+    if value is None or not math.isfinite(float(value)) or not -100 <= value <= 100:
+        return base
+    greater = known - bisect_right(sorted_known, value)
+    less = bisect_left(sorted_known, value)
+    buy_missing = 0 if value == 100 else missing
+    sell_missing = 0 if value == -100 else missing
+    base.update(buy_best_rank=greater+1, buy_worst_rank=greater+buy_missing+1,
+                sell_best_rank=less+1, sell_worst_rank=less+sell_missing+1)
+    def certainty(better, sign_ok, possible_missing):
+        if not sign_ok:
+            return False
+        if known < min_known or not tail_count:
+            return None
+        if better >= tail_count:
+            return False
+        if better + possible_missing < tail_count:
+            return True
+        return None
+    return {**base, "buy": certainty(greater, value > 0, buy_missing),
+            "sell": certainty(less, value < 0,sell_missing)}
+
+
 def analyze_universe(rows: list[MarketRow], p1: dict[str, Any]) -> tuple[list[EnrichedRow], MarketStats]:
     if not rows:
         raise ValueError("Cannot analyze an empty Coinalyze universe")
@@ -115,6 +152,18 @@ def analyze_universe(rows: list[MarketRow], p1: dict[str, Any]) -> tuple[list[En
         if row.spot_imbalance_4h is None:
             notes.append("SPOT_IMBALANCE_NA: Spot flow unavailable; scenarios requiring Spot confirmation remain unknown")
         quality_inputs_missing = False
+        invalid = [field for field in (row.raw or {}).get("invalid_market_fields", [])
+                   if field in {"market_cap_usd", "volume24_usd", "oi_usd",
+                                "oi_vol_ratio", "vol_mktcap_ratio", "oi_mktcap_ratio"}]
+        for field in ("market_cap_usd", "volume24_usd", "oi_usd"):
+            value = getattr(row, field)
+            if value is not None and (not math.isfinite(value) or value <= 0):
+                invalid.append(field)
+        for field, value in (("oi_vol_ratio", oi_vol), ("vol_mktcap_ratio", vol_mc), ("oi_mktcap_ratio", oi_mc)):
+            if value is not None and (not math.isfinite(value) or value < 0):
+                invalid.append(field)
+        if invalid:
+            flags.append("QUALITY_INVALID_DOMAIN:" + ",".join(invalid))
         if vol_mc is None:
             quality_inputs_missing = True
         elif vol_mc > float(thresholds.get("quality_vol_mktcap_max", 2.0)):
@@ -142,13 +191,16 @@ def analyze_universe(rows: list[MarketRow], p1: dict[str, Any]) -> tuple[list[En
     median_oi4h_usd = _median([r.oi_chg4h_usd for r in rows])
     f_rank, f_n = _rank_map(clean_rows, "futures_imbalance_4h")
     s_rank, s_n = _rank_map(clean_rows, "spot_imbalance_4h")
-    f_tail = _rank_tail_count(f_n, quantile)
-    s_tail = _rank_tail_count(s_n, quantile)
+    clean_population = len(clean_rows)
+    f_tail = _rank_tail_count(clean_population, quantile)
+    s_tail = _rank_tail_count(clean_population, quantile)
     min_rank_rows = max(1, int(thresholds.get("strong_flow_min_rows", 20)))
     f_rank_reliable = f_n >= min_rank_rows
     s_rank_reliable = s_n >= min_rank_rows
-    f_top_cutoff, f_bottom_cutoff = _rank_cutoffs(clean_rows, "futures_imbalance_4h", f_tail)
-    s_top_cutoff, s_bottom_cutoff = _rank_cutoffs(clean_rows, "spot_imbalance_4h", s_tail)
+    f_values = sorted(float(r.futures_imbalance_4h) for r in clean_rows
+                      if r.futures_imbalance_4h is not None and math.isfinite(r.futures_imbalance_4h))
+    s_values = sorted(float(r.spot_imbalance_4h) for r in clean_rows
+                      if r.spot_imbalance_4h is not None and math.isfinite(r.spot_imbalance_4h))
 
     btc = next((r for r in rows if r.symbol in {"BTC", "BTCUSDT", "BTCUSDT_PERP", "BTCUSDT_PERP.A"}), None)
     btc_change = btc.chg24_pct if btc else None
@@ -201,10 +253,10 @@ def analyze_universe(rows: list[MarketRow], p1: dict[str, Any]) -> tuple[list[En
         enriched_market = replace(
             row, oi_vol_ratio=oi_vol, vol_mktcap_ratio=vol_mc, oi_mktcap_ratio=oi_mc
         )
-        f_strong_buy = bool(is_quality_clean and f_rank_reliable and f is not None and f > 0 and f_top_cutoff is not None and f >= f_top_cutoff)
-        f_strong_sell = bool(is_quality_clean and f_rank_reliable and f is not None and f < 0 and f_bottom_cutoff is not None and f <= f_bottom_cutoff)
-        s_strong_buy = bool(is_quality_clean and s_rank_reliable and s is not None and s > 0 and s_top_cutoff is not None and s >= s_top_cutoff)
-        s_strong_sell = bool(is_quality_clean and s_rank_reliable and s is not None and s < 0 and s_bottom_cutoff is not None and s <= s_bottom_cutoff)
+        f_bounds = _flow_rank_bounds(f, f_values, clean_population, f_tail, min_rank_rows, clean=is_quality_clean)
+        s_bounds = _flow_rank_bounds(s, s_values, clean_population, s_tail, min_rank_rows, clean=is_quality_clean)
+        f_strong_buy, f_strong_sell = f_bounds["buy"] is True, f_bounds["sell"] is True
+        s_strong_buy, s_strong_sell = s_bounds["buy"] is True, s_bounds["sell"] is True
 
         notes = list(base_notes)
         if liq_coverage is not None:
@@ -274,6 +326,7 @@ def analyze_universe(rows: list[MarketRow], p1: dict[str, Any]) -> tuple[list[En
             s_strong_sell=s_strong_sell,
             quality_flags=list(flags),
             diagnostic_notes=notes,
+            flow_rank_certainty={"F": f_bounds, "S": s_bounds},
         ))
 
     stats = MarketStats(
@@ -292,7 +345,16 @@ def analyze_universe(rows: list[MarketRow], p1: dict[str, Any]) -> tuple[list[En
         oi24_count=sum(r.oi_chg24_pct is not None for r in rows),
         price_positive_count=sum(r.chg24_pct is not None and r.chg24_pct > 0 for r in rows),
         price_negative_count=sum(r.chg24_pct is not None and r.chg24_pct < 0 for r in rows),
-        price_count=sum(r.chg24_pct is not None for r in rows),
+        price_count=sum(r.price is not None and math.isfinite(r.price) and r.price > 0 for r in rows),
+        price_change_count=sum(r.chg24_pct is not None for r in rows),
+        f_rank_available=f_rank_reliable,
+        s_rank_available=s_rank_reliable,
+        quality_clean_population=clean_population,
+        f_known_quality_clean=f_n,
+        s_known_quality_clean=s_n,
+        flow_tail_count=f_tail,
+        median_f_lower=_median(f_values + [-100]*(clean_population-f_n)) if f_values else None,
+        median_f_upper=_median(f_values + [100]*(clean_population-f_n)) if f_values else None,
         btc_chg24_pct=btc_change,
         warnings=(
             ([f"Only {len(clean_rows)} quality-clean rows: P1 rank population is below {min_rank_rows}; strong-flow ranks are suppressed"]
@@ -311,6 +373,6 @@ def analyze_universe(rows: list[MarketRow], p1: dict[str, Any]) -> tuple[list[En
         stats.warnings.append(
             f"Incomplete Coinalyze flow coverage: Futures F {stats.f_count}/{stats.row_count} "
             f"({f_pct:.1f}%), Spot S {stats.s_count}/{stats.row_count} ({s_pct:.1f}%); "
-            "rank statistics use available quality-clean observations only"
+            "rank membership is certain only when it holds for every possible missing quality-clean value"
         )
     return enriched, stats
