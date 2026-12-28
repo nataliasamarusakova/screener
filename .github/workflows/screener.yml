@@ -41,18 +41,6 @@ jobs:
           fetch-depth: 1
           fetch-tags: false
 
-      - name: Initialize clean runtime state
-        if: ${{ hashFiles('.clean_start_pending') != '' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          # The marker is retained until the empty state is committed below.
-          # Re-running after a failed job therefore remains clean and idempotent.
-          rm -rf data
-          mkdir -p data
-          touch data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl
-          echo "Clean-start marker detected; historical runtime state is excluded."
-
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -357,23 +345,32 @@ jobs:
             exit 1
           fi
 
-          mkdir -p data
-          touch data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl
+          if [[ ! -f data/state_schema.json ]]; then
+            echo "No initialized current-schema state to persist"
+            exit 0
+          fi
           state_backup="$(mktemp -d)"
-          cleanup() { rm -rf "$state_backup"; }
+          cleanup() {
+            local status=$?
+            if [[ "$status" -eq 0 ]]; then
+              rm -rf "$state_backup"
+            else
+              echo "::warning::Persistence failed; runner-local backup retained until job cleanup (not a durable external backup)"
+            fi
+          }
           trap cleanup EXIT
-          copy_candidate_observations_daily() {
+          copy_candidate_observations_hourly() {
             local source_dir="$1" target_dir="$2"
             mkdir -p "$target_dir"
             if [[ -d "$source_dir" ]]; then
-              for journal in "$source_dir"/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].jsonl; do
+              for journal in "$source_dir"/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-[0-9][0-9].jsonl; do
                 [[ -f "$journal" ]] || continue
                 cp -a "$journal" "$target_dir/"
               done
             fi
           }
-          cp data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl "$state_backup/"
-          for journal in signal_evaluations signal_outcomes analytics_conflicts; do
+          cp data/state_schema.json data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl "$state_backup/"
+          for journal in signal_evaluations signal_outcomes analytics_conflicts decision_attempts; do
             mkdir -p "$state_backup/$journal"
             if [[ -d "data/$journal" ]]; then
               cp -a "data/$journal/." "$state_backup/$journal/"
@@ -383,7 +380,7 @@ jobs:
           if [[ -d data/pre_send_rejections ]]; then
             cp -a data/pre_send_rejections/. "$state_backup/pre_send_rejections/"
           fi
-          copy_candidate_observations_daily "data/candidate_observations" "$state_backup/candidate_observations"
+          copy_candidate_observations_hourly "data/candidate_observations" "$state_backup/candidate_observations"
           mkdir -p "$state_backup/universe_candles_1h"
           if [[ -d "data/universe_candles_1h" ]]; then
             cp -a "data/universe_candles_1h/." "$state_backup/universe_candles_1h/"
@@ -408,17 +405,6 @@ jobs:
               exit 1
             fi
             git reset --hard FETCH_HEAD
-            if [[ -f .clean_start_pending ]]; then
-              # Do not merge any records from the previous branch state on the
-              # first clean-start run. Stage deletions as well as fresh empty journals.
-              rm -rf data
-              mkdir -p data
-              touch data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl
-              # Reapply only this run's fresh state to the now-empty target.
-              python -m screener.merge_state --source "$state_backup" --target data --isolate-analytics
-              rm -f .clean_start_pending
-              git add -A data .clean_start_pending
-            else
               mkdir -p data
               python -m screener.merge_state --source "$state_backup" --target data --isolate-analytics
 
@@ -441,14 +427,11 @@ jobs:
           PY
 
               # runs.jsonl is invocation diagnostics, not cross-run strategy state.
-              if git ls-files --error-unmatch data/runs.jsonl >/dev/null 2>&1; then
-                git rm --cached -f data/runs.jsonl
-              fi
-              git add data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl
+              git add data/state_schema.json data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl
               if [[ -f data/poll_state.json ]]; then
                 git add data/poll_state.json
               fi
-              for journal in signal_evaluations signal_outcomes analytics_conflicts; do
+              for journal in signal_evaluations signal_outcomes analytics_conflicts decision_attempts; do
                 if [[ -d "data/$journal" ]]; then
                   git add "data/$journal/"
                 fi
@@ -457,15 +440,16 @@ jobs:
                 git add -A data/pre_send_rejections/
               fi
               if [[ -d data/candidate_observations ]]; then
-                # The directory is schema-restricted to UTC YYYY-MM-DD.jsonl
-                # journals by Store and merge_state. Stage additions, edits and
+                # Current UTC hourly journals are reconciled by Store and merge_state. Stage additions, edits and
                 # prune deletions so git reset cannot resurrect expired journals.
                 git add -A data/candidate_observations/
               fi
               if [[ -d data/universe_candles_1h ]]; then
                 git add "data/universe_candles_1h/"
               fi
-            fi
+            # Stop before a guaranteed GitHub size rejection; normal candidate
+            # journals are reconciled into bounded UTC-hour files above.
+            python -m screener.state_preflight
             if git diff --cached --quiet; then
               echo "Scanner state is already present on ${GITHUB_REF}; nothing to commit"
               pushed=true
@@ -483,8 +467,8 @@ jobs:
 
             if [[ "$attempt" -lt 5 ]]; then
               echo "::warning::State push failed; refreshing branch and merging append-only records before retry"
-              cp data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl "$state_backup/"
-              for journal in signal_evaluations signal_outcomes analytics_conflicts; do
+              cp data/state_schema.json data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl "$state_backup/"
+              for journal in signal_evaluations signal_outcomes analytics_conflicts decision_attempts; do
                 rm -rf "$state_backup/$journal"
                 mkdir -p "$state_backup/$journal"
                 if [[ -d "data/$journal" ]]; then
@@ -497,7 +481,7 @@ jobs:
                 cp -a data/pre_send_rejections/. "$state_backup/pre_send_rejections/"
               fi
               rm -rf "$state_backup/candidate_observations"
-              copy_candidate_observations_daily "data/candidate_observations" "$state_backup/candidate_observations"
+              copy_candidate_observations_hourly "data/candidate_observations" "$state_backup/candidate_observations"
               rm -rf "$state_backup/universe_candles_1h"
               mkdir -p "$state_backup/universe_candles_1h"
               if [[ -d "data/universe_candles_1h" ]]; then
