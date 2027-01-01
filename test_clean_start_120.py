@@ -138,6 +138,11 @@ def test_zero_state_mocked_cli_and_reject_wrong_state(tmp_path,monkeypatch,capsy
     now=datetime.now(timezone.utc)
     fresh=tmp_path/"fresh"
     settings=_settings(fresh)
+    # This legacy P1/CLI clean-start test intentionally isolates optional
+    # research transport; its time-dependent native bucket has dedicated tests.
+    settings.research_enabled = False
+    settings.research_native_enabled = False
+    settings.research_telegram_enabled = False
     monkeypatch.setattr(cli,"load_settings",lambda:settings)
     monkeypatch.setattr(service,"fetch_table",lambda **kwargs:_scrape(now,1,1))
     monkeypatch.setattr(service,"_technical_for_symbol",lambda *a,**k:{})

@@ -114,6 +114,16 @@ def test_degraded_poll_retains_telemetry_and_active_checks_without_advancing(tmp
                  "last_closed_1h":{"open_time_ms":hour_open,"close_time_ms":hour_open+3599999,
                                    "open":0.766,"high":0.767,"low":0.7655,"close":0.766}}
     monkeypatch.setattr(service, "_technical_for_symbol", lambda *args, **kwargs: dict(technical))
+    from screener.models import Candle
+    def active_history(_client, pair):
+        assert pair == "FILUSDT"
+        closed = technical["last_closed_1h"]
+        return dict(technical), [Candle(
+            closed["open_time_ms"], closed["close_time_ms"], closed["open"],
+            closed["high"], closed["low"], closed["close"], 1., 1., 1)]
+    monkeypatch.setattr(service, "_fetch_active_pair_history", active_history)
+    settings.research_enabled = False
+    settings.research_native_enabled = False
     progress = []
     monkeypatch.setattr(service, "_record_signal_progress", lambda *args, **kwargs: progress.append(1) or 0)
     monkeypatch.setattr(service, "_archive_universe_candles_1h", lambda *args, **kwargs: 0)
@@ -233,6 +243,16 @@ def test_degraded_retryable_cancellation_remains_active_and_retries_once(tmp_pat
     tech={"binance_symbol":"FILUSDT","last_closed_1h":{"open_time_ms":hour_open,
           "close_time_ms":hour_open+3599999,"open":0.766,"high":0.767,"low":0.7655,"close":0.766}}
     monkeypatch.setattr(service,"_technical_for_symbol",lambda *a,**kw:dict(tech))
+    from screener.models import Candle
+    def active_history(_client, pair):
+        assert pair == "FILUSDT"
+        closed = tech["last_closed_1h"]
+        return dict(tech), [Candle(
+            closed["open_time_ms"], closed["close_time_ms"], closed["open"],
+            closed["high"], closed["low"], closed["close"], 1., 1., 1)]
+    monkeypatch.setattr(service, "_fetch_active_pair_history", active_history)
+    settings.research_enabled = False
+    settings.research_native_enabled = False
     monkeypatch.setattr(service,"_record_signal_progress",lambda *a,**kw:0)
     class TransientTelegram(FakeTelegram):
         calls=0

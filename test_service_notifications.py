@@ -189,6 +189,11 @@ def test_scan_pipeline_dry_run_and_unchanged_snapshot_suppression(tmp_path, monk
         data_dir=tmp_path / "data",
         log_level="INFO", dry_run=True, p1=p1,
     )
+    # This P1 pipeline regression does not exercise the separate research
+    # delivery/native archive. Isolate that clock-dependent path explicitly.
+    settings.research_enabled = False
+    settings.research_native_enabled = False
+    settings.research_telegram_enabled = False
     fixed_time = datetime.now(timezone.utc)
     scraped = ScrapeResult(
         rows=markets, fetched_at=fixed_time, contract_type="PERPETUAL", pages_loaded=1,
@@ -1057,6 +1062,11 @@ def test_unchanged_coinalyze_poll_still_allows_fresh_1h_entry_processing(tmp_pat
         log_level="INFO", dry_run=False,
         p1={section: values.copy() for section, values in DEFAULT_P1_CONFIG.items()},
     )
+    # This P1 pipeline regression does not exercise the separate research
+    # delivery/native archive. Isolate that clock-dependent path explicitly.
+    settings.research_enabled = False
+    settings.research_native_enabled = False
+    settings.research_telegram_enabled = False
     rows = [MarketRow(
         symbol=f"ALT{i}USDT_PERP", name=f"ALT{i}", price=1.0,
         volume24_usd=100_000_000, oi_usd=100_000_000,
