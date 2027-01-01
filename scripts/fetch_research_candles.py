@@ -232,6 +232,12 @@ def init_db(conn: sqlite3.Connection) -> None:
       series TEXT PRIMARY KEY, requested_start_ms INTEGER, requested_end_ms INTEGER,
       actual_start_ms INTEGER, actual_end_ms INTEGER, rows INTEGER,
       expected_rows INTEGER, complete INTEGER, status TEXT, detail TEXT);
+    CREATE TABLE IF NOT EXISTS stage2_invalid_bars(
+      source TEXT NOT NULL, symbol TEXT NOT NULL, tf TEXT NOT NULL,
+      open_ms INTEGER NOT NULL, close_ms INTEGER NOT NULL,
+      open REAL NOT NULL, high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL,
+      volume REAL NOT NULL, raw TEXT NOT NULL, reason TEXT NOT NULL,
+      PRIMARY KEY(source,symbol,tf,open_ms));
     CREATE INDEX IF NOT EXISTS idx_stage2_bars_lookup
       ON stage2_bars(source,symbol,tf,open_ms);
     """)
@@ -255,11 +261,38 @@ def download_series(session: requests.Session, conn: sqlite3.Connection, *, symb
                      (series,series_start_ms,series_end_ms,None,None,0,0,1,"NO_CLOSED_BARS_IN_RANGE","Contract not yet listed or no closed bars in requested interval"))
         conn.commit()
         return
-    cursor = series_start_ms
-    if resume:
-        row = conn.execute("SELECT next_ms,requested_start_ms FROM stage2_checkpoint WHERE series=?", (series,)).fetchone()
-        if row and int(row[1]) == series_start_ms:
-            cursor = max(series_start_ms, int(row[0]))
+    if series_start_ms % interval or series_end_ms % interval:
+        raise ValueError("Research candle bounds must align to the requested interval")
+    # Verify existing cache rows before trusting a checkpoint from an older
+    # run. Preserve invalid source evidence outside the canonical bars table.
+    def valid_bar(opened, closed, op, hi, lo, cl, volume):
+        return (type(opened) is int and type(closed) is int
+                and series_start_ms <= opened < series_end_ms
+                and opened % interval == 0 and closed == opened + interval - 1
+                and all(type(x) in (int,float) and math.isfinite(x) for x in (op,hi,lo,cl,volume))
+                and min(op,hi,lo,cl) > 0 and volume >= 0
+                and hi >= max(op,lo,cl) and lo <= min(op,hi,cl))
+
+    existing = conn.execute(
+        "SELECT * FROM stage2_bars WHERE source=? AND symbol=? AND tf=? AND open_ms>=? AND open_ms<? ORDER BY open_ms",
+        (source,symbol,tf,series_start_ms,series_end_ms)).fetchall()
+    known = set()
+    for r in existing:
+        if valid_bar(*r[3:10]):
+            known.add(r[3])
+        else:
+            conn.execute("INSERT OR REPLACE INTO stage2_invalid_bars VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                         (*r,"Invalid cached candle geometry/grid/volume"))
+            conn.execute("DELETE FROM stage2_bars WHERE source=? AND symbol=? AND tf=? AND open_ms=?",
+                         (source,symbol,tf,r[3]))
+    conn.commit()
+
+    def first_gap(start):
+        while start < series_end_ms and start in known:
+            start += interval
+        return start
+
+    cursor = first_gap(series_start_ms) if resume else series_start_ms
     pages = 0
     while cursor < series_end_ms:
         payload = fetch_json(
@@ -268,43 +301,71 @@ def download_series(session: requests.Session, conn: sqlite3.Connection, *, symb
                     "endTime": series_end_ms - 1, "limit": 1500},
             timeout=timeout, max_retries=max_retries, request_interval=request_interval,
         )
+        if not isinstance(payload,list):
+            raise RuntimeError(f"Unexpected kline response for {series}")
         now_ms = int(time.time() * 1000)
-        bars = [r for r in payload if isinstance(r, list) and len(r) >= 7
-                and int(r[6]) < now_ms and int(r[0]) < series_end_ms]
-        if not bars:
-            conn.execute("INSERT INTO stage2_pages(series,start_ms,end_ms,rows,status,detail,created_utc) VALUES(?,?,?,?,?,?,?)",
-                         (series,cursor,series_end_ms,0,"EMPTY","No closed klines returned",dt.datetime.now(dt.timezone.utc).isoformat()))
-            conn.commit()
-            break
-        bars.sort(key=lambda r: int(r[0]))
-        rows = []
-        for r in bars:
-            op, hi, lo, cl, vol = map(float, (r[1], r[2], r[3], r[4], r[5]))
-            if not all(math.isfinite(x) for x in (op,hi,lo,cl,vol)) or min(op,hi,lo,cl) <= 0:
+        by_open = {}
+        duplicate = set()
+        rejected = 0
+        for r in payload:
+            if not isinstance(r,list) or len(r)<7:
+                rejected += 1
                 continue
-            rows.append((source,symbol,tf,int(r[0]),int(r[6]),op,hi,lo,cl,vol,json.dumps(r,separators=(",",":"))))
+            try:
+                opened,closed = int(r[0]),int(r[6])
+                if isinstance(r[0],bool) or isinstance(r[6],bool) or float(r[0]) != opened or float(r[6]) != closed:
+                    raise ValueError("Non-integer candle timestamp")
+                op, hi, lo, cl, vol = map(float,(r[1],r[2],r[3],r[4],r[5]))
+                if opened < cursor or closed >= now_ms or not valid_bar(opened,closed,op,hi,lo,cl,vol):
+                    raise ValueError("Invalid closed candle")
+                if opened in by_open or opened in duplicate:
+                    by_open.pop(opened,None)
+                    duplicate.add(opened)
+                    rejected += 1
+                    continue
+                by_open[opened]=(source,symbol,tf,opened,closed,op,hi,lo,cl,vol,json.dumps(r,separators=(",",":")))
+            except (TypeError,ValueError,OverflowError):
+                rejected += 1
+        rows = [by_open[t] for t in sorted(by_open)]
         conn.executemany("INSERT OR REPLACE INTO stage2_bars VALUES(?,?,?,?,?,?,?,?,?,?,?)", rows)
-        last_open = int(bars[-1][0])
-        next_cursor = last_open + interval
-        if next_cursor <= cursor:
-            raise RuntimeError(f"Pagination did not advance for {series}: cursor={cursor}, last={last_open}")
+        known.update(by_open)
+        # Ordinary resume always starts at the first missing grid slot,
+        # never after the newest observed timestamp. Stop this call when
+        # the source returns a hole rather than spin indefinitely.
+        if resume:
+            next_cursor = first_gap(cursor)
+        else:
+            # --no-resume still refetches complete cached pages, rather than
+            # jumping directly to the end based on pre-existing cache rows.
+            page_cursor = cursor
+            while page_cursor in by_open:
+                page_cursor += interval
+            next_cursor = page_cursor
+        checkpoint = first_gap(series_start_ms)
         stamp = dt.datetime.now(dt.timezone.utc).isoformat()
         conn.execute("INSERT INTO stage2_checkpoint(series,next_ms,requested_start_ms,updated_utc) VALUES(?,?,?,?) "
                      "ON CONFLICT(series) DO UPDATE SET next_ms=excluded.next_ms,requested_start_ms=excluded.requested_start_ms,updated_utc=excluded.updated_utc",
-                     (series,next_cursor,series_start_ms,stamp))
+                     (series,checkpoint,series_start_ms,stamp))
+        # A hole inside the returned page requires a later retry; contiguous
+        # short pages may continue while progress is possible.
+        last = max(by_open,default=cursor-interval)
+        gap_detected = next_cursor <= last or next_cursor <= cursor
+        status = "EMPTY" if not payload else "INCOMPLETE" if gap_detected or rejected else "OK"
         conn.execute("INSERT INTO stage2_pages(series,start_ms,end_ms,rows,status,detail,created_utc) VALUES(?,?,?,?,?,?,?)",
-                     (series,cursor,min(series_end_ms,next_cursor),len(rows),"OK","",stamp))
+                     (series,cursor,min(series_end_ms,max(cursor,last+interval)),len(rows),status,
+                      f"rejected={rejected}; first_missing={checkpoint}" if status!="OK" else "",stamp))
         conn.commit()
         pages += 1
-        cursor = next_cursor
-        if len(payload) < 1500:
+        if gap_detected:
             break
-    actual = conn.execute("SELECT COUNT(*),MIN(open_ms),MAX(open_ms) FROM stage2_bars WHERE source=? AND symbol=? AND open_ms>=? AND open_ms<?",
-                          (source,symbol,series_start_ms,series_end_ms)).fetchone()
-    count, first, last = actual
-    expected = max(0, (series_end_ms - series_start_ms + interval - 1) // interval)
-    complete = int(count == expected)
-    detail = "" if complete else f"expected={expected}; stored={count}; missing_or_unlisted={max(0,expected-count)}"
+        cursor = next_cursor
+    # Recompute rather than trust the latest network page; all expected
+    # aligned open timestamps must exist and have exact closing timestamps.
+    count = len(known)
+    first, last = (min(known),max(known)) if known else (None,None)
+    expected = (series_end_ms-series_start_ms)//interval
+    complete = int(count==expected and first_gap(series_start_ms)==series_end_ms)
+    detail = "" if complete else f"expected={expected}; stored={count}; missing_or_unlisted={expected-count}; first_missing={first_gap(series_start_ms)}"
     conn.execute("INSERT INTO stage2_quality VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(series) DO UPDATE SET "
                  "requested_start_ms=excluded.requested_start_ms,requested_end_ms=excluded.requested_end_ms,actual_start_ms=excluded.actual_start_ms,actual_end_ms=excluded.actual_end_ms,rows=excluded.rows,expected_rows=excluded.expected_rows,complete=excluded.complete,status=excluded.status,detail=excluded.detail",
                  (series,series_start_ms,series_end_ms,first,last,count,expected,complete,"COMPLETE" if complete else "INCOMPLETE",detail))
