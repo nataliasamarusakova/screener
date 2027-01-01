@@ -23,6 +23,7 @@ concurrency:
 
 jobs:
   scan:
+    if: github.ref_type == 'branch'
     runs-on: ubuntu-24.04
     # Leave a persistence window after the scanner step times out.
     timeout-minutes: 25
@@ -35,11 +36,59 @@ jobs:
       LOG_LEVEL: INFO
 
     steps:
+      - name: Start checkout timing
+        shell: bash
+        run: echo "SCREENER_CHECKOUT_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          # queue: single may start a pending dispatch after another run commits state.
+          # Resolve the current branch tip, not the event's stale state snapshot.
+          ref: ${{ github.ref }}
           fetch-depth: 1
           fetch-tags: false
+
+      - name: Measure checkout state size
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${SCREENER_CHECKOUT_STARTED:-}" =~ ^[0-9]+$ ]]; then
+            echo "Checkout elapsed seconds (including step transition): $(( $(date +%s) - SCREENER_CHECKOUT_STARTED ))"
+          fi
+          git count-objects -vH
+          python3 - <<'PY'
+          import collections
+          import subprocess
+
+          counts = collections.Counter()
+          sizes = collections.Counter()
+          tree = subprocess.check_output(["git", "ls-tree", "-r", "-l", "-z", "HEAD"])
+          for item in tree.split(b"\0"):
+              if not item:
+                  continue
+              meta, path = item.split(b"\t", 1)
+              fields = meta.split()
+              if fields[1] != b"blob" or not fields[-1].isdigit():
+                  continue
+              section = "source"
+              if path.startswith(b"data/"):
+                  section = "data"
+                  if path.startswith(b"data/candidate_observations/"):
+                      section = "candidate_observations"
+                  elif path.startswith(b"data/research_history/"):
+                      section = "research_history"
+              counts[section] += 1
+              sizes[section] += int(fields[-1])
+          for section in sorted(counts):
+              print(f"Tracked {section}: files={counts[section]} bytes={sizes[section]}")
+          PY
+
+      - name: Verify queued workflow and state contract
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/check_checkout_revision.sh
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -88,6 +137,9 @@ jobs:
                   raise SystemExit(f"{package}: expected {wanted}, got {actual}")
               print(f"{package}=={actual}: OK")
           PY
+
+      - name: Validate state schema before scanning
+        run: python -m screener.state_schema --data-dir data
 
       - name: Run full regression suite
         id: tests
@@ -201,6 +253,7 @@ jobs:
           proxy_conf="$vpn_dir/wireproxy.conf"
           printf '%s\n' "$WIREGUARD_CONF" > "$wg_conf"
           chmod 600 "$wg_conf"
+          unset WIREGUARD_CONF
 
           # Validate key fields locally without echoing any secret values to Actions logs.
           python - "$wg_conf" <<'PY'
@@ -246,7 +299,10 @@ jobs:
           BindAddress = 127.0.0.1:18080
           EOF2
           chmod 600 "$proxy_conf"
-          "$HOME/.local/bin/wireproxy" --configtest -c "$proxy_conf"
+          if ! "$HOME/.local/bin/wireproxy" --configtest -c "$proxy_conf" >"$vpn_dir/configtest.log" 2>&1; then
+            echo "::error::WireProxy configuration check failed; raw diagnostics suppressed."
+            exit 1
+          fi
           "$HOME/.local/bin/wireproxy" -c "$proxy_conf" >"$vpn_dir/wireproxy.log" 2>&1 &
           echo $! > "$vpn_dir/wireproxy.pid"
 
@@ -265,8 +321,7 @@ jobs:
           done
           if [[ "$probe_ok" != "true" || ! -s "$vpn_dir/binance-ping.json" ]]; then
             echo "::error::Binance API is not reachable through WireProxy."
-            cat "$vpn_dir/binance-probe.log" || true
-            cat "$vpn_dir/wireproxy.log" || true
+            echo "::warning::Raw proxy diagnostics are not printed because they can contain sensitive configuration."
             exit 1
           fi
           echo "Binance API connectivity through WireProxy: OK"
@@ -285,6 +340,12 @@ jobs:
           SHADOW_ENTRY_EXECUTION_TYPE: ${{ vars.SHADOW_ENTRY_EXECUTION_TYPE || 'TAKER' }}
           SHADOW_EXIT_EXECUTION_TYPE: ${{ vars.SHADOW_EXIT_EXECUTION_TYPE || 'TAKER' }}
           SHADOW_NOTIONAL_USD: ${{ vars.SHADOW_NOTIONAL_USD || '1000' }}
+          SCREENER_RESEARCH_ENABLED: ${{ vars.SCREENER_RESEARCH_ENABLED || 'true' }}
+          SCREENER_RESEARCH_NATIVE_ENABLED: ${{ vars.SCREENER_RESEARCH_NATIVE_ENABLED || 'true' }}
+          SCREENER_P1_CONTROL_TELEGRAM_ENABLED: ${{ vars.SCREENER_P1_CONTROL_TELEGRAM_ENABLED || 'true' }}
+          SCREENER_RESEARCH_TELEGRAM_ENABLED: ${{ vars.SCREENER_RESEARCH_TELEGRAM_ENABLED || 'true' }}
+          # Only the GitHub-hosted branch workflow can prove remote durability before POST.
+          RESEARCH_GIT_DURABILITY: "true"
           SCREENER_LONG_A_ENTRY_QUALITY: ${{ vars.SCREENER_LONG_A_ENTRY_QUALITY || 'true' }}
           BINANCE_FETCH_15M_CONTEXT: ${{ vars.BINANCE_FETCH_15M_CONTEXT || 'true' }}
           COINALYZE_TIMEOUT_MS: "45000"
@@ -318,20 +379,27 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -n "${VPN_DIR:-}" && -f "$VPN_DIR/wireproxy.pid" ]]; then
-            pid="$(cat "$VPN_DIR/wireproxy.pid" || true)"
-            if [[ -n "$pid" ]]; then
-              kill "$pid" >/dev/null 2>&1 || true
-              for _ in $(seq 1 10); do
-                if ! kill -0 "$pid" >/dev/null 2>&1; then break; fi
-                sleep 1
-              done
-              kill -9 "$pid" >/dev/null 2>&1 || true
+          if [[ -n "${VPN_DIR:-}" && -d "$VPN_DIR" ]]; then
+            # A failed configuration check may precede PID creation. Always
+            # remove the private configuration and logs, not just live proxies.
+            if [[ -f "$VPN_DIR/wireproxy.pid" ]]; then
+              pid="$(cat "$VPN_DIR/wireproxy.pid" || true)"
+              if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+                kill "$pid" >/dev/null 2>&1 || true
+                for _ in $(seq 1 10); do
+                  if ! kill -0 "$pid" >/dev/null 2>&1; then break; fi
+                  sleep 1
+                done
+                if kill -0 "$pid" >/dev/null 2>&1; then
+                  kill -9 "$pid" >/dev/null 2>&1 || true
+                fi
+              fi
             fi
-            rm -rf "$VPN_DIR"
+            rm -rf -- "$VPN_DIR"
           fi
 
       - name: Persist scanner state on the current branch
+        id: persist_state
         if: always() && steps.tests.outcome == 'success'
         shell: bash
         run: |
@@ -349,13 +417,13 @@ jobs:
             echo "No initialized current-schema state to persist"
             exit 0
           fi
-          state_backup="$(mktemp -d)"
+          state_backup="$(mktemp -d "$RUNNER_TEMP/screener-state-XXXXXX")"
           cleanup() {
             local status=$?
             if [[ "$status" -eq 0 ]]; then
               rm -rf "$state_backup"
             else
-              echo "::warning::Persistence failed; runner-local backup retained until job cleanup (not a durable external backup)"
+              echo "::warning::Persistence failed; retain the reviewed state-only backup for recovery"
             fi
           }
           trap cleanup EXIT
@@ -369,25 +437,37 @@ jobs:
               done
             fi
           }
-          cp data/state_schema.json data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl "$state_backup/"
-          for journal in signal_evaluations signal_outcomes analytics_conflicts decision_attempts; do
-            mkdir -p "$state_backup/$journal"
-            if [[ -d "data/$journal" ]]; then
-              cp -a "data/$journal/." "$state_backup/$journal/"
+          backup_state() {
+            local state_backup="$1"
+            cp -a data/state_schema.json data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl "$state_backup/"
+            for journal in signal_evaluations signal_outcomes analytics_conflicts decision_attempts research_history research_delivery; do
+              mkdir -p "$state_backup/$journal"
+              if [[ -d "data/$journal" ]]; then
+                cp -a "data/$journal/." "$state_backup/$journal/"
+              fi
+            done
+            mkdir -p "$state_backup/pre_send_rejections"
+            if [[ -d data/pre_send_rejections ]]; then
+              cp -a data/pre_send_rejections/. "$state_backup/pre_send_rejections/"
             fi
-          done
-          mkdir -p "$state_backup/pre_send_rejections"
-          if [[ -d data/pre_send_rejections ]]; then
-            cp -a data/pre_send_rejections/. "$state_backup/pre_send_rejections/"
-          fi
-          copy_candidate_observations_hourly "data/candidate_observations" "$state_backup/candidate_observations"
-          mkdir -p "$state_backup/universe_candles_1h"
-          if [[ -d "data/universe_candles_1h" ]]; then
-            cp -a "data/universe_candles_1h/." "$state_backup/universe_candles_1h/"
-          fi
-          if [[ -f data/poll_state.json ]]; then
-            cp data/poll_state.json "$state_backup/"
-          fi
+            copy_candidate_observations_hourly "data/candidate_observations" "$state_backup/candidate_observations"
+            mkdir -p "$state_backup/universe_candles_1h"
+            if [[ -d "data/universe_candles_1h" ]]; then
+              cp -a "data/universe_candles_1h/." "$state_backup/universe_candles_1h/"
+            fi
+            if [[ -f data/poll_state.json ]]; then
+              cp -a data/poll_state.json "$state_backup/"
+            fi
+            # A recovery artifact may contain only actual state files, never a link
+            # that could point into runner credentials or unrelated files.
+            if [[ -n "$(find "$state_backup" -type l -print -quit)" ]]; then
+              echo "::error::Unexpected symlink in state backup; refusing persistence and upload"
+              return 1
+            fi
+            printf '%s\n' "State backup copy completed" > "$state_backup/BACKUP_COMPLETE"
+            printf 'SCREENER_STATE_BACKUP=%s\n' "$state_backup" >> "$GITHUB_ENV"
+          }
+          backup_state "$state_backup"
 
           # Serialize this workflow with queue: single, but also reconcile with
           # external branch updates (manual pushes/other workflows). JSONL files
@@ -395,13 +475,19 @@ jobs:
           pushed=false
           for attempt in 1 2 3 4 5; do
             echo "Persisting scanner state (attempt ${attempt}/5)"
-            if ! git fetch --no-tags origin "$GITHUB_REF"; then
+            if ! git fetch --depth=1 --no-tags origin "$GITHUB_REF"; then
               if [[ "$attempt" -lt 5 ]]; then
                 echo "::warning::Unable to fetch branch; retrying state persistence"
                 sleep "$attempt"
                 continue
               fi
               echo "::error::Unable to fetch branch after five attempts"
+              exit 1
+            fi
+            # A concurrent state-only commit is safe. A concurrent deployment is not:
+            # never merge with an unreviewed newer implementation of the storage schema.
+            if [[ ! "${SCREENER_SCAN_SOURCE_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || ! git diff --quiet "$SCREENER_SCAN_SOURCE_SHA" FETCH_HEAD -- .github/workflows/screener.yml screener scripts requirements.txt VERSION; then
+              echo "::error::Scanner code changed while the run was active; retain state backup instead of merging with a different version"
               exit 1
             fi
             git reset --hard FETCH_HEAD
@@ -431,7 +517,7 @@ jobs:
               if [[ -f data/poll_state.json ]]; then
                 git add data/poll_state.json
               fi
-              for journal in signal_evaluations signal_outcomes analytics_conflicts decision_attempts; do
+              for journal in signal_evaluations signal_outcomes analytics_conflicts decision_attempts research_history research_delivery; do
                 if [[ -d "data/$journal" ]]; then
                   git add "data/$journal/"
                 fi
@@ -467,31 +553,12 @@ jobs:
 
             if [[ "$attempt" -lt 5 ]]; then
               echo "::warning::State push failed; refreshing branch and merging append-only records before retry"
-              cp data/state_schema.json data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl "$state_backup/"
-              for journal in signal_evaluations signal_outcomes analytics_conflicts decision_attempts; do
-                rm -rf "$state_backup/$journal"
-                mkdir -p "$state_backup/$journal"
-                if [[ -d "data/$journal" ]]; then
-                  cp -a "data/$journal/." "$state_backup/$journal/"
-                fi
-              done
-              rm -rf "$state_backup/pre_send_rejections"
-              mkdir -p "$state_backup/pre_send_rejections"
-              if [[ -d data/pre_send_rejections ]]; then
-                cp -a data/pre_send_rejections/. "$state_backup/pre_send_rejections/"
-              fi
-              rm -rf "$state_backup/candidate_observations"
-              copy_candidate_observations_hourly "data/candidate_observations" "$state_backup/candidate_observations"
-              rm -rf "$state_backup/universe_candles_1h"
-              mkdir -p "$state_backup/universe_candles_1h"
-              if [[ -d "data/universe_candles_1h" ]]; then
-                cp -a "data/universe_candles_1h/." "$state_backup/universe_candles_1h/"
-              fi
-              if [[ -f data/poll_state.json ]]; then
-                cp data/poll_state.json "$state_backup/"
-              else
-                rm -f "$state_backup/poll_state.json"
-              fi
+              # Never delete the only complete backup before a replacement succeeds.
+              next_backup="$(mktemp -d "$RUNNER_TEMP/screener-state-XXXXXX")"
+              backup_state "$next_backup"
+              previous_backup="$state_backup"
+              state_backup="$next_backup"
+              rm -rf "$previous_backup"
               sleep "$attempt"
             fi
           done
@@ -500,3 +567,13 @@ jobs:
             echo "::error::Unable to persist scanner state after five attempts"
             exit 1
           fi
+
+      - name: Preserve failed persistence state
+        if: always() && steps.persist_state.outcome == 'failure' && env.SCREENER_STATE_BACKUP != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: screener-state-recovery-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.SCREENER_STATE_BACKUP }}
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 3

@@ -28,6 +28,13 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 1
+          fetch-tags: false
+          # This read-only diagnostic imports source only. Sparse cone checkout
+          # keeps root requirements.txt and screener/, excluding the history tree.
+          sparse-checkout: |
+            screener
+          sparse-checkout-cone-mode: true
 
       - name: Set up Python
         uses: actions/setup-python@v5
