@@ -1,0 +1,208 @@
+{
+  "cells": [
+    {
+      "calibration_n": 135,
+      "q70": 0.5080139772011227,
+      "q85": 0.5717631204690767,
+      "q95": 0.6430049309999287,
+      "regime": "risk_on",
+      "side": "LONG",
+      "size": "small",
+      "source": "size_regime"
+    },
+    {
+      "calibration_n": 256,
+      "q70": 0.5447542247854078,
+      "q85": 0.6081859562985943,
+      "q95": 0.6769233143525886,
+      "regime": "risk_off",
+      "side": "LONG",
+      "size": "small",
+      "source": "size_regime"
+    },
+    {
+      "calibration_n": 113,
+      "q70": 0.5676347241809157,
+      "q85": 0.6091708363969308,
+      "q95": 0.6877801594157319,
+      "regime": "chop",
+      "side": "LONG",
+      "size": "small",
+      "source": "size_regime"
+    },
+    {
+      "calibration_n": 155,
+      "q70": 0.5578811369509044,
+      "q85": 0.6427777777777777,
+      "q95": 0.7037011316872428,
+      "regime": "risk_on",
+      "side": "LONG",
+      "size": "mid",
+      "source": "size_regime"
+    },
+    {
+      "calibration_n": 275,
+      "q70": 0.569041888126321,
+      "q85": 0.6374781014538454,
+      "q95": 0.7156027203402482,
+      "regime": "risk_off",
+      "side": "LONG",
+      "size": "mid",
+      "source": "size_regime"
+    },
+    {
+      "calibration_n": 125,
+      "q70": 0.6037811644403172,
+      "q85": 0.6661329963541898,
+      "q95": 0.736812851521519,
+      "regime": "chop",
+      "side": "LONG",
+      "size": "mid",
+      "source": "size_regime"
+    },
+    {
+      "calibration_n": 141,
+      "q70": 0.5301241085486709,
+      "q85": 0.5957673427804019,
+      "q95": 0.6851671760674262,
+      "regime": "risk_on",
+      "side": "LONG",
+      "size": "large",
+      "source": "size_regime"
+    },
+    {
+      "calibration_n": 256,
+      "q70": 0.5353085370265487,
+      "q85": 0.6042662325970867,
+      "q95": 0.6771793069426493,
+      "regime": "risk_off",
+      "side": "LONG",
+      "size": "large",
+      "source": "size_regime"
+    },
+    {
+      "calibration_n": 114,
+      "q70": 0.5751104927135307,
+      "q85": 0.6399940929505675,
+      "q95": 0.7201710716885771,
+      "regime": "chop",
+      "side": "LONG",
+      "size": "large",
+      "source": "size_regime"
+    },
+    {
+      "calibration_n": 135,
+      "q70": 0.5726308806649917,
+      "q85": 0.6078661230598849,
+      "q95": 0.6707861050772704,
+      "regime": "risk_on",
+      "side": "SHORT",
+      "size": "small",
+      "source": "size_regime"
+    },
+    {
+      "calibration_n": 256,
+      "q70": 0.5603915702348007,
+      "q85": 0.617609695262666,
+      "q95": 0.7009413218724739,
+      "regime": "risk_off",
+      "side": "SHORT",
+      "size": "small",
+      "source": "size_regime"
+    },
+    {
+      "calibration_n": 113,
+      "q70": 0.5661907252799909,
+      "q85": 0.6112685723514212,
+      "q95": 0.6756260840836124,
+      "regime": "chop",
+      "side": "SHORT",
+      "size": "small",
+      "source": "size_regime"
+    },
+    {
+      "calibration_n": 155,
+      "q70": 0.5417695473251029,
+      "q85": 0.6050745884773663,
+      "q95": 0.6402525436046511,
+      "regime": "risk_on",
+      "side": "SHORT",
+      "size": "mid",
+      "source": "size_regime"
+    },
+    {
+      "calibration_n": 275,
+      "q70": 0.5797124642756136,
+      "q85": 0.6463611688952678,
+      "q95": 0.7033591409025297,
+      "regime": "risk_off",
+      "side": "SHORT",
+      "size": "mid",
+      "source": "size_regime"
+    },
+    {
+      "calibration_n": 125,
+      "q70": 0.5642894632581068,
+      "q85": 0.6169882786011818,
+      "q95": 0.6727361232199941,
+      "regime": "chop",
+      "side": "SHORT",
+      "size": "mid",
+      "source": "size_regime"
+    },
+    {
+      "calibration_n": 141,
+      "q70": 0.5302867383512545,
+      "q85": 0.6017336442793545,
+      "q95": 0.6772946188756136,
+      "regime": "risk_on",
+      "side": "SHORT",
+      "size": "large",
+      "source": "size_regime"
+    },
+    {
+      "calibration_n": 256,
+      "q70": 0.5599847467822323,
+      "q85": 0.6252440795271232,
+      "q95": 0.7349860962909689,
+      "regime": "risk_off",
+      "side": "SHORT",
+      "size": "large",
+      "source": "size_regime"
+    },
+    {
+      "calibration_n": 114,
+      "q70": 0.6015207983212273,
+      "q85": 0.6425708889632255,
+      "q95": 0.6995232920755566,
+      "regime": "chop",
+      "side": "SHORT",
+      "size": "large",
+      "source": "size_regime"
+    }
+  ],
+  "metadata": {
+    "calibration_clocks": 23,
+    "calibration_labels": "none: raw snapshots only; new deterministic prereg freeze, not proof of recovered old ESS cutoffs",
+    "calibration_side_rows": 3140,
+    "clock_precision": "archived UTC timestamp truncated to millisecond as prior documented draft",
+    "end_exclusive_utc": "2026-12-18T00:00:00+00:00",
+    "interval_scored_rows": 3854,
+    "omitted_invalid_or_conflicting": 0,
+    "raw_clocks": 127,
+    "raw_full_archive_clocks": 127,
+    "raw_full_archive_rows": 11388,
+    "source_archive_name": "Screener.zip",
+    "source_archive_sha256": "4d010feff51280d60e8ee322cc2b9fe4a45605df6d3c728dd42f747e5b46c222",
+    "source_nested_archives": [
+      "screener-main v1.zip",
+      "screener-main v1.1.zip"
+    ],
+    "source_reconstruction": "periodic full market_rows joined snapshots; exact same-clock candidate full/partial rows verified and merged only for roster completeness; no candidate condition/scenario/price-outcome used",
+    "start_utc": "2026-12-14T00:00:00+00:00"
+  },
+  "method_id": "ESS_RAW_PREREG_4H_ANCHORS_2027_01_01",
+  "provenance": "New deterministic ESS prereg calibration with completed UTC 4h reference anchors from original old Screener.zip raw FULL tables, 14–17 Dec 2026 UTC, no PnL labels; not recovered historic ESS threshold table.",
+  "research_only": true,
+  "sha256": "ba65e9f33f907603af500a4686064087453c43756e0041bd536b2ece87a1ffe2"
+}

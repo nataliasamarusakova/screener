@@ -8,16 +8,22 @@ Always copy the exact event_key, recipient_key and contract_type from
 ``data/notifications.jsonl``. The recipient_key is the stored HMAC value, not
 the raw Telegram chat ID. With --apply, the command backs up the JSONL file and
 removes only records whose event_state and delivery_status are both FAILED.
-The next scan can retry only while the market trigger is still valid and fresh.
+A matching durable P1 delivery claim always blocks this command; manual
+review of the authoritative claim is required. No claim is ever removed or
+rewritten. A legacy event without such a claim may be retried only while
+the market trigger is still valid and fresh.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
+import os
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .state_schema import ensure_state_schema
+from .history import ResearchHistory, _directory_lock
 from .merge_state import _canonical, _read_jsonl, _write_atomic
 
 
@@ -36,10 +42,43 @@ def rearm_failed_notification(
     if not event_key or not recipient_key or not contract_type:
         raise ValueError("event_key, recipient_key and contract_type must be non-empty")
 
-    ensure_state_schema(Path(data_dir),create=False)
+    ensure_state_schema(Path(data_dir),create=False,validate_tree=True)
     path = Path(data_dir) / "notifications.jsonl"
     if not path.is_file():
         raise FileNotFoundError(f"Notification history does not exist: {path}")
+    # Apply and inspection share the same directory lock as Store append,
+    # retention and target-side merge. Inspection creates no files.
+    with _directory_lock(Path(data_dir)):
+        return _rearm_locked(path, event_key, recipient_key, contract_type, apply=apply)
+
+
+
+def _matching_p1_claims(data_dir, event_key, recipient_key, contract_type):
+    """Match the exact key namespace used by service._P1Intent.
+
+    Entry failures use the original event key; permanent cancellation and
+    reversal failures add FAILED| to the stable intent key. Generation belongs
+    to the claim episode, not to the underlying stable event hash.
+    """
+    keys = {event_key}
+    if event_key.startswith(("FAILED|CANCEL|", "FAILED|REVERSAL|")):
+        keys.add(event_key.removeprefix("FAILED|"))
+    hashes = {hashlib.sha256(f"{contract_type}|{key}".encode()).hexdigest() for key in keys}
+    recipient = recipient_key.removeprefix("hmac-sha256:")
+    prepared, terminals = {}, {}
+    for record in ResearchHistory(data_dir).iter_deliveries():
+        if record["status"] == "PREPARED":
+            intent = record.get("intent") or {}
+            if (record.get("state") in {"P1_ENTRY", "P1_CANCEL", "P1_REVERSAL"}
+                    and record.get("recipient_hash") == recipient
+                    and intent.get("contract_type") == contract_type
+                    and intent.get("event_key_sha256") in hashes):
+                prepared[record["delivery_id"]] = record
+        else:
+            terminals[record["delivery_id"]] = record["status"]
+    return [terminals.get(did, "PREPARED") for did in prepared]
+
+def _rearm_locked(path, event_key, recipient_key, contract_type, *, apply):
     records = _read_jsonl(path, strict_tail=True)
     matching_indices = [
         index for index, record in enumerate(records)
@@ -63,18 +102,37 @@ def rearm_failed_notification(
         "recipient_key": recipient_key,
         "contract_type": contract_type,
         "matching_records": len(matching_indices),
-        "applied": bool(apply),
+        "applied": False,
     }
+    claims = _matching_p1_claims(path.parent, event_key, recipient_key, contract_type)
+    result["blocked"] = bool(claims)
+    result["durable_claim_count"] = len(claims)
+    if claims:
+        statuses = ", ".join(sorted(set(claims)))
+        reason = f"Durable P1 claim exists ({statuses}); manual review required; no re-arm permitted"
+        result["reason"] = reason
+        if apply:
+            raise ValueError(reason)
+        return result
     if not apply:
         return result
 
     backup = path.with_name(
         f"{path.name}.before-rearm-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}.bak"
     )
-    backup.write_bytes(path.read_bytes())
+    with backup.open("xb") as stream:
+        stream.write(path.read_bytes())
+        stream.flush()
+        os.fsync(stream.fileno())
+    dfd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
     remove = set(matching_indices)
     retained = [record for index, record in enumerate(records) if index not in remove]
     _write_atomic(path, "".join(_canonical(record) + "\n" for record in retained))
+    result["applied"] = True
     result["backup"] = str(backup)
     return result
 
@@ -100,7 +158,10 @@ def main() -> None:
     for key, value in result.items():
         print(f"{key}: {value}")
     if not args.apply:
-        print("Dry-run only. Add --apply after correcting the Telegram configuration/problem.")
+        if result.get("blocked"):
+            print("Dry-run only. Durable claim blocks --apply: review authoritative state manually.")
+        else:
+            print("Dry-run only. Add --apply after correcting the Telegram configuration/problem.")
 
 
 if __name__ == "__main__":

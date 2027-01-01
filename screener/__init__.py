@@ -1,11 +1,18 @@
 """Coinalyze perpetual-market screener and Telegram observer."""
+from pathlib import Path
+import re
 
-# v1.1.9: update Playwright/Chromium and verify browser-native Coinalyze request headers.
-# v1.1.8: recreate Coinalyze browser contexts on transient navigation failures;
-# add bounded retry backoff, native Chromium UA, and redacted document diagnostics.
-# v1.1.7: applies playwright-stealth 2.x to the browser context before page creation.
-# v1.1.6: fixes higher-low event identity, research fetch retries/symbols, Spot gap age and cooldown persistence.
-# v1.1.5: adds immutable, descriptive signal-open telemetry; entry rules unchanged.
-# v1.1.4: retest freshness is enforced independently from the breakout/retest
-# lookback window. The production quality OI floor is $30m.
-__version__ = "1.2.0"
+
+def _read_version(path: Path) -> str:
+    """One release identity shared by CLI, Telegram, API headers and journals."""
+    try:
+        text = path.read_text(encoding="ascii")
+    except (OSError, UnicodeError) as exc:
+        raise RuntimeError("Missing or unreadable root VERSION file") from exc
+    # One explicit version, with optional terminal newline; never guess a version.
+    if not re.fullmatch(r"screener-v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?\n?", text):
+        raise RuntimeError("Invalid root VERSION file; expected screener-vMAJOR.MINOR[.PATCH]")
+    return text.rstrip("\n")
+
+
+VERSION = _read_version(Path(__file__).resolve().parents[1] / "VERSION")

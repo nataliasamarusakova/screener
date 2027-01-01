@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import html
+import hashlib
 import logging
 import math
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote
 
 import requests
@@ -25,6 +27,8 @@ logging.getLogger("requests.packages.urllib3.connectionpool").setLevel(logging.W
 
 def _safe_telegram_truncate(message: str, limit: int = 3900) -> str:
     """Compact alerts are not silently truncated; fail closed on oversized content."""
+    if not isinstance(message, str) or not message:
+        raise ValueError("Telegram message must be a non-empty string")
     if len(message) > limit:
         raise ValueError(f"Telegram message exceeds safe limit ({len(message)} > {limit})")
     return message
@@ -281,6 +285,7 @@ def format_alert(
     if warnings:
         lines.append("")
         lines.extend(f"⚠️ {_esc(warning)}" for warning in warnings)
+    lines.insert(0, "<b>КОНТРОЛЬНЫЙ СЦЕНАРИЙ P1 • историческая прибыльность не доказана</b>")
     return _safe_telegram_truncate("\n".join(lines), limit=3900)
 
 
@@ -303,10 +308,27 @@ def format_reversal_message(
     old_label = old_scenario.upper() if old_scenario.upper().startswith(("LONG", "SHORT")) else f"{old_direction.upper()} {old_scenario.upper()}"
     new_label = new_scenario.upper() if new_scenario.upper().startswith(("LONG", "SHORT")) else f"{new_direction.upper()} {new_scenario.upper()}"
     return (
-        f"🔄 <b>РАЗВОРОТ</b> — <code>{_esc(pair)}</code>\n"
+        f"🔄 <b>РАЗВОРОТ</b> — <code>{_esc(pair)}</code> • контроль P1, историческая прибыльность не доказана\n"
         f"{_esc(old_label)} → {_esc(new_label)}\n"
         f"Противоположный сценарий подтверждён закрытыми 1H-свечами."
     )
+
+
+@dataclass(frozen=True)
+class PreparedTelegramMessage:
+    """A message prepared after Telegram pacing, for one particular POST.
+
+    A rejected preflight has text=None. validate may reject a payload
+    that became stale during preparation; it is called immediately before
+    the transport starts the POST. A definite rejection/429 is safe to
+    prepare again; an ambiguous delivery is never blindly retried.
+    """
+
+    text: str | None
+    reason: str | None = None
+    processing_error: bool = False
+    validate: Callable[[], str | None] | None = None
+    decision_id: str | None = None
 
 
 class TelegramClient:
@@ -314,6 +336,7 @@ class TelegramClient:
         self, token: str, chat_ids: list[str], timeout_sec: float = 15.0,
         min_interval_per_chat_sec: float = 3.05,
         min_interval_global_sec: float = 0.04,
+        max_transport_wait_sec: float = 120.0,
     ) -> None:
         if not math.isfinite(float(min_interval_per_chat_sec)) or min_interval_per_chat_sec < 0:
             raise ValueError("min_interval_per_chat_sec must be finite and non-negative")
@@ -331,8 +354,40 @@ class TelegramClient:
         self._last_chat_request_at: dict[str, float] = {}
         self._last_global_request_at: float | None = None
         self._global_blocked_until = 0.0
+        if not math.isfinite(float(max_transport_wait_sec)) or not 0 <= float(max_transport_wait_sec) <= 120.0:
+            raise ValueError("max_transport_wait_sec must be finite and in [0, 120]")
+        self.max_transport_wait_sec = float(max_transport_wait_sec)
+        self._retry_after_callback: Callable[[float], Any] | None = None
+        self._retry_persistence_failed = False
+        self._persisted_scan_deferred = False
+        self.cooldown_state_unknown = False
 
-    def _pace_chat(self, chat_id: str) -> None:
+    @property
+    def scan_cooldown_active(self) -> bool:
+        return self._persisted_scan_deferred
+
+    def configure_retry_after(self, remaining_seconds: float, persist: Callable[[float], Any] | None = None,
+                              *, defer_for_scan: bool = False) -> None:
+        """Install persisted bot-wide cooldown before any preflight or POST."""
+        if not math.isfinite(float(remaining_seconds)) or remaining_seconds < 0:
+            raise ValueError("Invalid persisted Telegram cooldown")
+        if persist is not None and not callable(persist):
+            raise TypeError("Telegram cooldown persistence must be callable")
+        self._global_blocked_until = max(self._global_blocked_until, time.monotonic() + float(remaining_seconds))
+        self._retry_after_callback = persist
+        self._persisted_scan_deferred = bool(defer_for_scan and remaining_seconds > 0)
+
+    def cooldown_remaining(self) -> float:
+        remaining = max(0.0, self._global_blocked_until - time.monotonic())
+        if self._retry_persistence_failed:
+            return max(remaining, self.max_transport_wait_sec + 1.0)
+        if self._persisted_scan_deferred:
+            return max(remaining, 0.001)  # fixed scan deferral even if deadline expires
+        return remaining
+
+    def _pace_chat(self, chat_id: str, remaining_wait_budget: float) -> tuple[float, float]:
+        """Return (blocked seconds, slept seconds); never sleep past budget."""
+
         now = time.monotonic()
         last_chat = self._last_chat_request_at.get(str(chat_id))
         last_global = self._last_global_request_at
@@ -343,8 +398,21 @@ class TelegramClient:
             waits.append(self.min_interval_global_sec - (now - last_global))
         waits.append(self._global_blocked_until - now)
         wait = max(waits, default=0.0)
+        if self._persisted_scan_deferred:
+            return self.cooldown_remaining(), 0.0
+        if self._retry_persistence_failed:
+            return max(wait, self.max_transport_wait_sec + 1.0), 0.0
+        if wait > remaining_wait_budget:
+            return wait, 0.0
         if wait > 0:
             time.sleep(wait)
+            return 0.0, wait
+        return 0.0, 0.0
+
+    def _mark_request_started(self, chat_id: str) -> None:
+        # Stamp the POST, not the beginning of a potentially slow preflight.
+        # This preserves actual request pacing even when quote retrieval takes
+        # several seconds; a suppressed preflight consumes no request quota.
         sent_at = time.monotonic()
         self._last_chat_request_at[str(chat_id)] = sent_at
         self._last_global_request_at = sent_at
@@ -356,80 +424,178 @@ class TelegramClient:
     def send(
         self, text: str, chat_ids: list[str] | None = None
     ) -> list[dict[str, Any]]:
+        """Send static content (e.g. a confirmed closed-candle cancellation)."""
+        return self._send(text, chat_ids=chat_ids, prepare=None)
+
+    def send_prepared(
+        self,
+        prepare: Callable[[str, int], PreparedTelegramMessage],
+        chat_ids: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Refresh mutable content and all entry guards before every POST.
+
+        The callback runs after any per-chat/global pacing and server
+        retry_after. It must not be evaluated before entering this method.
+        Exceptions raised by the callback propagate without a POST (e.g.
+        a Binance scan-level abort).
+        """
+        if not callable(prepare):
+            raise TypeError("prepare must be callable")
+        return self._send(None, chat_ids=chat_ids, prepare=prepare)
+
+    def _send(
+        self, text: str | None, *, chat_ids: list[str] | None,
+        prepare: Callable[[str, int], PreparedTelegramMessage] | None,
+    ) -> list[dict[str, Any]]:
         if not self.configured:
             log.warning("Telegram is not configured; notification skipped")
             return []
         recipients = self.chat_ids if chat_ids is None else chat_ids
         url = f"https://api.telegram.org/bot{self.token}/sendMessage"
         results: list[dict[str, Any]] = []
-        payload_text = _safe_telegram_truncate(text)
+        static_payload = _safe_telegram_truncate(text) if prepare is None else None
         for chat_id in recipients:
             attempts = 0
+            post_attempts: list[dict[str, Any]] = []
+            post_evidence: dict[str, Any] | None = None
+            wait_budget = self.max_transport_wait_sec
+
+            def mark(outcome: str, *, status_code: int | None = None) -> None:
+                if post_evidence is not None:
+                    post_evidence["outcome"] = outcome
+                    if status_code is not None:
+                        post_evidence["http_status_code"] = status_code
+
+            def finish(result: dict[str, Any]) -> None:
+                # Preserve the static send API and existing callers. The
+                # prepared send adds explicit transport evidence, with no URL,
+                # credentials or raw recipient beyond the legacy chat_id field.
+                if prepare is not None:
+                    result["post_attempts"] = list(post_attempts)
+                results.append(result)
+
             while attempts < 3:
                 attempts += 1
-                self._pace_chat(str(chat_id))
+                post_evidence = None
+                blocked_seconds, slept_seconds = self._pace_chat(str(chat_id), wait_budget)
+                wait_budget = max(0.0, wait_budget - slept_seconds)
+                if blocked_seconds > 0:
+                    finish({
+                        "chat_id": chat_id, "sent": False, "delivery_unknown": False,
+                        "permanent_failure": False, "retry_after_seconds": blocked_seconds,
+                        "reason": "TELEGRAM_COOLDOWN_PERSIST_FAILED" if self._retry_persistence_failed else "TELEGRAM_COOLDOWN",
+                        "error": "Telegram cooldown active; no POST attempted",
+                    })
+                    break
+                prepared = None
+                payload_text = static_payload
+                if prepare is not None:
+                    prepared = prepare(str(chat_id), attempts)
+                    if not isinstance(prepared, PreparedTelegramMessage):
+                        raise TypeError("prepare must return PreparedTelegramMessage")
+                    if prepared.text is None:
+                        finish({
+                            "chat_id": chat_id, "sent": False, "delivery_unknown": False,
+                            "permanent_failure": False, "suppressed": True,
+                            "reason": prepared.reason or "PRE_SEND_REJECTED",
+                            "processing_error": prepared.processing_error,
+                        })
+                        break
+                    try:
+                        payload_text = _safe_telegram_truncate(prepared.text)
+                    except (TypeError, ValueError):
+                        finish({
+                            "chat_id": chat_id, "sent": False, "delivery_unknown": False,
+                            "permanent_failure": False, "suppressed": True,
+                            "reason": "INVALID_PREPARED_MESSAGE", "processing_error": True,
+                        })
+                        break
+
+                # Assemble all immutable request fields before final freshness
+                # validation. Nothing which can wait for pacing or retry_after
+                # is allowed between this validation and the POST.
+                payload = {
+                    "chat_id": chat_id,
+                    "text": payload_text,
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                }
+                if prepared is not None:
+                    digest = hashlib.sha256(payload_text.encode("utf-8")).hexdigest()
+                    if prepared.validate is not None:
+                        reason = prepared.validate()
+                        if reason is not None:
+                            finish({
+                                "chat_id": chat_id, "sent": False, "delivery_unknown": False,
+                                "permanent_failure": False, "suppressed": True,
+                                "reason": str(reason), "processing_error": False,
+                            })
+                            break
+                    post_evidence = {
+                        "attempt": attempts,
+                        "post_started_at_ms": int(datetime.now(timezone.utc).timestamp() * 1000),
+                        "payload_sha256": digest,
+                        "decision_id": prepared.decision_id,
+                    }
+                    post_attempts.append(post_evidence)
+                self._mark_request_started(str(chat_id))
                 try:
-                    response = requests.post(
-                        url,
-                        json={
-                            "chat_id": chat_id,
-                            "text": payload_text,
-                            "parse_mode": "HTML",
-                            "disable_web_page_preview": True,
-                        },
-                        timeout=self.timeout_sec,
-                    )
+                    response = requests.post(url, json=payload, timeout=self.timeout_sec)
                 except requests.exceptions.ConnectTimeout as exc:
-                    # Requests documents ConnectTimeout as safe to retry: the
-                    # TCP connection was not established, so the POST was not
-                    # delivered to Telegram. Keep it retryable across scans if
-                    # all local attempts are exhausted.
+                    # Explicitly safe: TCP connection was not established.
+                    mark("CONNECT_TIMEOUT_NOT_DELIVERED")
                     safe_error = _safe_telegram_error(exc, self.token, chat_id)
                     if attempts < 3:
                         log.warning("Telegram connection timed out before POST delivery; retrying recipient")
                         continue
-                    results.append({
+                    finish({
                         "chat_id": chat_id, "sent": False, "delivery_unknown": False,
                         "permanent_failure": False, "error": safe_error,
                     })
                     log.warning("Telegram connection could not be established after retries: %s", safe_error)
                     break
                 except requests.RequestException as exc:
-                    # Telegram may have accepted a POST before the connection
-                    # failed. A blind retry can duplicate a cancellation/reversal.
-                    # The Bot API token is part of the URL and must never reach logs/JSONL.
+                    mark("DELIVERY_UNKNOWN")
                     safe_error = _safe_telegram_error(exc, self.token, chat_id)
-                    results.append({"chat_id": chat_id, "sent": False, "delivery_unknown": True, "error": safe_error})
+                    finish({"chat_id": chat_id, "sent": False, "delivery_unknown": True, "error": safe_error})
                     log.error("Telegram delivery outcome unknown for a configured recipient: %s", safe_error)
                     break
 
                 if response.status_code == 429:
+                    mark("RATE_LIMIT_NOT_DELIVERED", status_code=429)
                     try:
                         retry_after = float((response.json().get("parameters") or {}).get("retry_after", 1))
                         if not math.isfinite(retry_after) or retry_after < 0:
                             raise ValueError("invalid retry_after")
                     except (ValueError, TypeError, AttributeError, OverflowError):
                         retry_after = 1.0
-                    # Treat retry_after as a bot-wide cooldown because the Bot API
-                    # does not identify whether this 429 is chat-scoped or global.
-                    # This also prevents messages to other recipients from leaking
-                    # through while the server-mandated wait is still active.
                     self._global_blocked_until = max(
                         self._global_blocked_until, time.monotonic() + retry_after
                     )
-                    if attempts < 3:
-                        # _pace_chat applies the exact server cooldown before retry.
+                    if self._retry_after_callback is not None:
+                        try:
+                            self._retry_after_callback(retry_after)
+                        except Exception:
+                            # Transport failure is definite, but the next
+                            # ephemeral runner cannot rely on this cooldown.
+                            # No further POSTs in this client; log no raw error.
+                            self._retry_persistence_failed = True
+                            self.cooldown_state_unknown = True
+                            log.error("Telegram cooldown persistence failed; all further POSTs blocked")
+                    if attempts < 3 and not self._retry_persistence_failed and retry_after <= wait_budget:
+                        # Re-enter pacing AND re-run preflight after the wait.
                         continue
-                    results.append({
+                    finish({
                         "chat_id": chat_id, "sent": False, "delivery_unknown": False,
+                        "permanent_failure": False, "retry_after_seconds": retry_after,
+                        "reason": "TELEGRAM_COOLDOWN_PERSIST_FAILED" if self._retry_persistence_failed else "TELEGRAM_COOLDOWN",
                         "error": f"Telegram rate limit; retry_after={retry_after}s",
                     })
                     break
 
                 if response.status_code >= 500:
-                    # A server-side error after a POST is treated as ambiguous;
-                    # don't re-send an event which may already have been accepted.
-                    results.append({
+                    mark("DELIVERY_UNKNOWN", status_code=response.status_code)
+                    finish({
                         "chat_id": chat_id, "sent": False, "delivery_unknown": True,
                         "error": f"Telegram server error {response.status_code}",
                     })
@@ -437,58 +603,74 @@ class TelegramClient:
 
                 try:
                     response.raise_for_status()
-                    payload = response.json()
+                    response_payload = response.json()
                 except (requests.RequestException, ValueError) as exc:
                     permanent_failure = (
                         400 <= response.status_code < 500
                         and response.status_code not in {408, 425, 429}
                     )
-                    results.append({
+                    unknown = response.status_code < 400 or response.status_code == 408
+                    mark("DELIVERY_UNKNOWN" if unknown else
+                         "PERMANENT_REJECTION" if permanent_failure else "DEFINITE_REJECTION",
+                         status_code=response.status_code)
+                    finish({
                         "chat_id": chat_id, "sent": False,
-                        "delivery_unknown": response.status_code < 400,
+                        "delivery_unknown": unknown,
                         "permanent_failure": permanent_failure,
                         "error": _safe_telegram_error(exc, self.token, chat_id),
                     })
                     break
-                if not isinstance(payload, dict):
-                    # A successful HTTP status with an unexpected JSON shape does
-                    # not prove whether Telegram accepted the POST. Do not crash
-                    # the whole scan or classify this as a permanent rejection.
-                    results.append({
+                if not isinstance(response_payload, dict):
+                    mark("DELIVERY_UNKNOWN", status_code=response.status_code)
+                    finish({
                         "chat_id": chat_id, "sent": False, "delivery_unknown": True,
                         "error": "Telegram returned a non-object JSON response",
                     })
                     break
-                if payload.get("ok") is not True:
-                    error_code = payload.get("error_code")
+                if response_payload.get("ok") is not True:
+                    error_code = response_payload.get("error_code")
                     try:
                         error_status = int(error_code)
                     except (TypeError, ValueError):
                         error_status = None
-                    result = {
-                        "chat_id": chat_id, "sent": False,
-                        "delivery_unknown": "ok" not in payload,
-                        "error": _safe_telegram_error(payload.get("description", "Telegram API returned ok=false"), self.token, chat_id),
-                    }
-                    if (
-                        error_status is not None
+                    unknown = response_payload.get("ok") is not False or error_status == 408
+                    permanent = (
+                        not unknown and error_status is not None
                         and 400 <= error_status < 500
                         and error_status not in {408, 425, 429}
-                    ):
+                    )
+                    result = {
+                        "chat_id": chat_id, "sent": False,
+                        "delivery_unknown": unknown,
+                        "error": _safe_telegram_error(response_payload.get("description", "Telegram API returned ok=false"), self.token, chat_id),
+                    }
+                    if permanent:
                         result["permanent_failure"] = True
-                    results.append(result)
+                    mark("DELIVERY_UNKNOWN" if unknown else
+                         "PERMANENT_REJECTION" if permanent else "DEFINITE_REJECTION",
+                         status_code=response.status_code)
+                    finish(result)
                     break
-                result_payload = payload.get("result")
+                result_payload = response_payload.get("result")
                 if not isinstance(result_payload, dict):
-                    results.append({
+                    mark("DELIVERY_UNKNOWN", status_code=response.status_code)
+                    finish({
                         "chat_id": chat_id, "sent": False, "delivery_unknown": True,
                         "error": "Telegram success response omitted the result object",
                     })
                     break
-                results.append({
+                message_id = result_payload.get("message_id")
+                if type(message_id) is not int or message_id <= 0:
+                    mark("DELIVERY_UNKNOWN", status_code=response.status_code)
+                    finish({
+                        "chat_id": chat_id, "sent": False, "delivery_unknown": True,
+                        "error": "Telegram success response omitted a valid message ID",
+                    })
+                    break
+                mark("SENT", status_code=response.status_code)
+                finish({
                     "chat_id": chat_id, "sent": True, "delivery_unknown": False,
-                    "message_id": result_payload.get("message_id"),
+                    "message_id": message_id,
                 })
                 break
         return results
-

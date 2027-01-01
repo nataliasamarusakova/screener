@@ -148,13 +148,26 @@ class Settings:
     shadow_entry_execution_type: str = "TAKER"
     shadow_exit_execution_type: str = "TAKER"
     shadow_notional_usd: float = 1_000.0
+    # Research observations are separate from P1 control notifications.
+    research_enabled: bool = True
+    research_telegram_enabled: bool = True
+    research_git_durability: bool = False
+    research_native_enabled: bool = True
+    p1_control_alerts_enabled: bool = True
 
 
 def _bool_env(name: str, default: bool) -> bool:
     value = os.getenv(name)
     if value is None or not value.strip():
         return default
-    return value.strip().lower() in {"1", "true", "yes", "on"}
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    # In particular, a typo such as DRY_RUN=tru must not switch to live
+    # delivery, and RESEARCH_GIT_DURABILITY=tru must not disable reservations.
+    raise ValueError(f"{name} must be a boolean (true/false)")
 
 
 def _text_env(name: str, default: str) -> str:
@@ -245,6 +258,11 @@ def load_settings(root: Path = ROOT) -> Settings:
         shadow_entry_execution_type=entry_execution_type,
         shadow_exit_execution_type=exit_execution_type,
         shadow_notional_usd=shadow_notional,
+        research_enabled=_bool_env("SCREENER_RESEARCH_ENABLED", True),
+        research_telegram_enabled=_bool_env("SCREENER_RESEARCH_TELEGRAM_ENABLED", True),
+        research_git_durability=_bool_env("RESEARCH_GIT_DURABILITY", False),
+        research_native_enabled=_bool_env("SCREENER_RESEARCH_NATIVE_ENABLED", True),
+        p1_control_alerts_enabled=_bool_env("SCREENER_P1_CONTROL_TELEGRAM_ENABLED", True),
     )
 
     settings.p1.setdefault("scanner", {})["fetch_15m_context"] = _bool_env(

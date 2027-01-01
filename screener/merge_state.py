@@ -24,6 +24,9 @@ from typing import Any
 from .state_schema import ensure_state_schema
 from .observation import (reconcile, candidate_paths, candidate_identity, hourly_name,
                           validate_partition, partition_day, MAX_CANDIDATE_BYTES)
+from .history import (HISTORY_DIRECTORY, DELIVERY_DIRECTORY, atomic_bytes,
+                      merge_delivery_files, merge_history_files,
+                      merge_history_partition, _validate_history_filename, _directory_lock)
 
 JSONL_FILES = ("snapshots.jsonl", "market_rows.jsonl", "notifications.jsonl")
 
@@ -67,6 +70,11 @@ def _write_atomic(path: Path, content: str) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary_name, path)
+        fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
     except Exception:
         try:
             os.unlink(temporary_name)
@@ -195,8 +203,20 @@ def _read_poll_state(path: Path) -> dict[str, Any]:
         value = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"Unreadable poll state file: {path}") from exc
-    if not isinstance(value, dict) or not isinstance(value.get("contracts"), dict):
+    if (not isinstance(value, dict) or type(value.get("schema_version")) is not int
+            or value["schema_version"] != 1 or not isinstance(value.get("contracts"), dict)):
         raise ValueError(f"Invalid poll state schema: {path}")
+    if "telegram_retry_until" in value:
+        raw = value["telegram_retry_until"]
+        try:
+            if not isinstance(raw, str):
+                raise ValueError("not a string")
+            parsed = datetime.fromisoformat(raw)
+            if parsed.tzinfo is None or parsed.utcoffset() is None:
+                raise ValueError("missing timezone")
+            parsed.astimezone(timezone.utc)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Invalid telegram_retry_until in poll state: {path}") from exc
     return value
 
 
@@ -221,7 +241,7 @@ def _merge_poll_state(remote_path: Path, local_path: Path) -> str:
             if new_at > old_at:
                 contracts[str(contract)] = dict(state)
     merged: dict[str, Any] = {"schema_version": 1, "contracts": contracts}
-    for cooldown_key in ("binance_cooldown_until", "binance_spot_cooldown_until"):
+    for cooldown_key in ("binance_cooldown_until", "binance_spot_cooldown_until", "telegram_retry_until"):
         cooldowns = [
             state[cooldown_key]
             for state in (remote, local)
@@ -405,8 +425,23 @@ def _merge_universe_candles_1h(source_dir: Path, target_dir: Path) -> dict[str, 
 def merge_state(source_dir: Path, target_dir: Path, *, isolate_analytics: bool = False) -> None:
     source_dir = Path(source_dir)
     target_dir = Path(target_dir)
-    ensure_state_schema(source_dir,create=False)
-    ensure_state_schema(target_dir,create=True)
+    ensure_state_schema(source_dir,create=False,validate_tree=True)
+    ensure_state_schema(target_dir,create=True,validate_tree=True)
+    # The source is a frozen backup. Prevent target-side append/rewrite races
+    # with Store/rearm, delivery claims and immutable history collectors.
+    with _directory_lock(target_dir), _directory_lock(target_dir / DELIVERY_DIRECTORY), _directory_lock(target_dir / HISTORY_DIRECTORY):
+        _merge_state_locked(source_dir, target_dir, isolate_analytics=isolate_analytics)
+
+
+def _merge_state_locked(source_dir: Path, target_dir: Path, *, isolate_analytics: bool) -> None:
+    # Research delivery is a critical external-effect journal. Unlike
+    # research history, conflicts are never isolated or silently discarded.
+    prepared_delivery = merge_delivery_files(
+        source_dir / DELIVERY_DIRECTORY, target_dir / DELIVERY_DIRECTORY,
+    )
+    prepared_history = None if isolate_analytics else merge_history_files(
+        source_dir / HISTORY_DIRECTORY, target_dir / HISTORY_DIRECTORY,
+    )
     source_snapshots = _read_jsonl(source_dir / "snapshots.jsonl")
     target_snapshots = _read_jsonl(target_dir / "snapshots.jsonl")
     manifests = _merge_snapshots(target_snapshots, source_snapshots)
@@ -427,8 +462,10 @@ def merge_state(source_dir: Path, target_dir: Path, *, isolate_analytics: bool =
         poll_state_content = _merge_poll_state(target_poll, source_poll)
 
     def write_core():
-        _write_atomic(target_dir / "snapshots.jsonl", "".join(_canonical(row) + "\n" for row in manifests))
+        for filename, content in prepared_delivery.items():
+            atomic_bytes(target_dir / DELIVERY_DIRECTORY / filename, content)
         _write_atomic(target_dir / "market_rows.jsonl", "".join(_canonical(row) + "\n" for row in market_rows))
+        _write_atomic(target_dir / "snapshots.jsonl", "".join(_canonical(row) + "\n" for row in manifests))
         _write_atomic(target_dir / "notifications.jsonl", "".join(_canonical(row) + "\n" for row in notifications))
         if poll_state_content is not None:
             _write_atomic(target_poll, poll_state_content)
@@ -473,6 +510,31 @@ def merge_state(source_dir: Path, target_dir: Path, *, isolate_analytics: bool =
                                        "files": {str(file.relative_to(source_dir / name)): base64.b64encode(chunk).decode("ascii")}})
         print(f"::warning::Analytics merge isolated: {name}: {exc}")
 
+    if isolate_analytics:
+        # Research observations are immutable within each UTC hour. Only
+        # changed local partitions are merged; malformed/conflicting local
+        # bytes are quarantined instead of altering remote evidence. Critical
+        # delivery shards were already fully validated before write_core().
+        source_history = source_dir / HISTORY_DIRECTORY
+        target_history = target_dir / HISTORY_DIRECTORY
+        if source_history.exists():
+            for local in sorted(source_history.iterdir()):
+                if local.name.startswith("."):
+                    continue
+                try:
+                    if not local.is_file():
+                        raise ValueError(f"Unexpected research history entry: {local.name}")
+                    _validate_history_filename(local.name)
+                    remote = target_history / local.name
+                    if remote.is_file() and filecmp.cmp(local, remote, shallow=False):
+                        continue
+                    content = merge_history_partition(local, remote)
+                except (ValueError, KeyError, TypeError, OverflowError, OSError) as exc:
+                    files = [local] if local.is_file() else list(local.rglob("*"))
+                    quarantine(HISTORY_DIRECTORY, files, exc)
+                    continue
+                atomic_bytes(remote, content)
+
     for name, merge in streams.items():
         if isolate_analytics and name == "candidate_observations":
             # Current UTC-hour journals are disjoint by identity. Merge each
@@ -499,19 +561,22 @@ def merge_state(source_dir: Path, target_dir: Path, *, isolate_analytics: bool =
                 try:
                     files = merge(source_dir / name, target_dir / name,
                                   paths=([remote] if remote else []) + [local])
-                except (ValueError, OverflowError, OSError) as exc:
+                except (ValueError, KeyError, TypeError, OverflowError, OSError) as exc:
                     quarantine(name, [local], exc)
                     continue
                 _write_candidate_partitions(target_dir / name, files)
             continue
         try:
             prepared[name] = merge(source_dir / name, target_dir / name)
-        except (ValueError, OverflowError, OSError) as exc:
+        except (ValueError, KeyError, TypeError, OverflowError, OSError) as exc:
             if not isolate_analytics:
                 raise
             quarantine(name, sorted((source_dir / name).rglob("*.jsonl")), exc)
     if not isolate_analytics:
         write_core()
+        assert prepared_history is not None
+        for filename, content in prepared_history.items():
+            atomic_bytes(target_dir / HISTORY_DIRECTORY / filename, content)
     for name, files in prepared.items():
         if name == "candidate_observations":
             _write_candidate_partitions(target_dir / name, files)

@@ -14,6 +14,7 @@ from typing import Any, Iterable
 
 from .models import MarketRow
 from .state_schema import ensure_state_schema
+from .history import ResearchHistory, _directory_lock
 from .observation import (reconcile, candidate_paths, candidate_identity, hourly_name,
                           validate_partition, MAX_CANDIDATE_BYTES)
 
@@ -35,7 +36,7 @@ class Store:
 
     def __init__(self, data_dir: Path, *, create_files: bool = True) -> None:
         self.data_dir = Path(data_dir)
-        ensure_state_schema(self.data_dir,create=create_files)
+        ensure_state_schema(self.data_dir,create=create_files,validate_tree=True)
         if create_files:
             self.data_dir.mkdir(parents=True,exist_ok=True)
         self.snapshots_path = self.data_dir / "snapshots.jsonl"
@@ -55,7 +56,9 @@ class Store:
             # Analytical directories are created lazily on the first append so
             # dry-runs do not change the persisted data tree.
         self._manifests_cache: list[dict[str, Any]] | None = None
+        self._manifests_cache_signature: tuple[int, int, int] | None = None
         self._history_cache: dict[str, list[dict[str, Any]]] | None = None
+        self._history_cache_signature: tuple[tuple[int, int, int], tuple[int, int, int]] | None = None
         self._notification_cache: list[dict[str, Any]] | None = None
         self._notification_cache_signature: tuple[int, int] | None = None
         self._signal_evaluation_keys: set[tuple[Any, ...]] | None = None
@@ -197,12 +200,29 @@ class Store:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary_name, path)
+            Store._fsync_directory(path.parent)
         except Exception:
             try:
                 os.unlink(temporary_name)
             except FileNotFoundError:
                 pass
             raise
+
+    @staticmethod
+    def _fsync_directory(path: Path) -> None:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _file_signature(path: Path) -> tuple[int, int, int]:
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            return (0, 0, 0)
+        return stat.st_ino, stat.st_mtime_ns, stat.st_size
 
     @staticmethod
     def _as_utc_datetime(value: Any) -> datetime:
@@ -303,11 +323,16 @@ class Store:
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     def _snapshot_manifests(self) -> list[dict[str, Any]]:
-        if self._manifests_cache is None:
+        # Cross-instance append/merge can invalidate a previously warmed cache.
+        signature = self._file_signature(self.snapshots_path)
+        if self._manifests_cache is None or self._manifests_cache_signature != signature:
             self._manifests_cache = [
                 r for r in self._read_jsonl(self.snapshots_path)
                 if r.get("record_type") == "snapshot"
             ]
+            # Keep the pre-read signature so a concurrent write triggers a
+            # refresh on the next access, even if it races this read.
+            self._manifests_cache_signature = signature
         return self._manifests_cache
 
     def _history_index(self) -> dict[str, list[dict[str, Any]]]:
@@ -317,7 +342,8 @@ class Store:
         intact forever. Validate the complete snapshot before exposing any of its
         rows to historical scenario rules.
         """
-        if self._history_cache is None:
+        signature = (self._file_signature(self.snapshots_path), self._file_signature(self.market_rows_path))
+        if self._history_cache is None or self._history_cache_signature != signature:
             rows_by_snapshot: dict[str, list[dict[str, Any]]] = {}
             invalid_snapshots: set[str] = set()
             for item in self._read_jsonl(self.market_rows_path):
@@ -385,6 +411,7 @@ class Store:
             for records in index.values():
                 records.sort(key=lambda row: str(row.get("snapshot_at", "")))
             self._history_cache = index
+            self._history_cache_signature = signature
         return self._history_cache
 
     def snapshot_unchanged(self, contract_type: str, rows: list[MarketRow]) -> bool:
@@ -410,16 +437,8 @@ class Store:
             # fully processed. On first deployment, re-evaluate rather than
             # suppressing a signal because a previous run may have failed.
             return False
-        try:
-            state = json.loads(self.poll_state_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            log.warning("Ignoring unreadable poll state; treating current poll as new")
-            return False
-        if not isinstance(state, dict):
-            return False
-        contracts = state.get("contracts")
-        if not isinstance(contracts, dict):
-            return False
+        state = self._read_poll_state_strict()
+        contracts = state["contracts"]
         previous = contracts.get(expected_contract)
         previous_hash = previous.get("snapshot_hash") if isinstance(previous, dict) else None
         return isinstance(previous_hash, str) and bool(previous_hash) and previous_hash == current_hash
@@ -428,30 +447,31 @@ class Store:
         self, contract_type: str, rows: list[MarketRow], *, polled_at: datetime | None = None
     ) -> None:
         """Atomically persist a poll only after its live scan completed successfully."""
-        expected_contract = str(contract_type).upper()
-        current_hash = self._canonical_snapshot(expected_contract, rows)
-        state: dict[str, Any] = {}
-        if self.poll_state_path.exists():
-            try:
-                loaded = json.loads(self.poll_state_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    state = loaded
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                log.warning("Replacing unreadable poll state after successful scan")
-        contracts = state.get("contracts")
-        if not isinstance(contracts, dict):
-            contracts = {}
-        previous = contracts.get(expected_contract)
-        if isinstance(previous, dict) and previous.get("snapshot_hash") == current_hash:
-            return
-
-        timestamp = polled_at or datetime.now(timezone.utc)
-        contracts[expected_contract] = {
-            "snapshot_hash": current_hash,
-            "polled_at": self._utc_iso(timestamp),
-        }
-        payload = {**state, "schema_version": 1, "contracts": contracts}
-        self._write_poll_state(payload)
+        with _directory_lock(self.data_dir):
+            expected_contract = str(contract_type).upper()
+            current_hash = self._canonical_snapshot(expected_contract, rows)
+            state = self._read_poll_state_strict()
+            contracts = state["contracts"]
+            previous = contracts.get(expected_contract)
+            timestamp = self._as_utc_datetime(polled_at or datetime.now(timezone.utc))
+            if previous is not None:
+                if not isinstance(previous, dict):
+                    raise ValueError("Invalid previous poll state")
+                previous_at = self._as_utc_datetime(previous["polled_at"])
+                if timestamp < previous_at:
+                    return
+                if timestamp == previous_at:
+                    if previous.get("snapshot_hash") != current_hash:
+                        raise ValueError("Conflicting poll states at the same timestamp")
+                    return
+            # Even a repeated explicit successful observation advances
+            # the ordering watermark; a delayed older poll cannot replace it.
+            contracts[expected_contract] = {
+                "snapshot_hash": current_hash,
+                "polled_at": self._utc_iso(timestamp),
+            }
+            payload = {**state, "schema_version": 1, "contracts": contracts}
+            self._write_poll_state(payload)
 
     def _read_poll_state_strict(self) -> dict[str, Any]:
         if not self.poll_state_path.exists():
@@ -460,9 +480,24 @@ class Store:
             state = json.loads(self.poll_state_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValueError(f"Unreadable critical poll state: {self.poll_state_path}") from exc
-        if not isinstance(state, dict) or not isinstance(state.get("contracts"), dict):
+        if (not isinstance(state, dict) or type(state.get("schema_version")) is not int
+                or state["schema_version"] != 1 or not isinstance(state.get("contracts"), dict)):
             raise ValueError(f"Invalid critical poll state schema: {self.poll_state_path}")
+        if "telegram_retry_until" in state:
+            self._telegram_deadline(state["telegram_retry_until"])
         return state
+
+    @staticmethod
+    def _telegram_deadline(raw: Any) -> datetime:
+        if not isinstance(raw, str):
+            raise ValueError("Invalid telegram_retry_until in critical poll state")
+        try:
+            parsed = datetime.fromisoformat(raw)
+            if parsed.tzinfo is None or parsed.utcoffset() is None:
+                raise ValueError("missing timezone")
+            return parsed.astimezone(timezone.utc)
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ValueError("Invalid telegram_retry_until in critical poll state") from exc
 
     def _write_poll_state(self, payload: dict[str, Any]) -> None:
         fd, temporary_name = tempfile.mkstemp(
@@ -475,6 +510,7 @@ class Store:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary_name, self.poll_state_path)
+            self._fsync_directory(self.poll_state_path.parent)
         except Exception:
             try:
                 os.unlink(temporary_name)
@@ -503,29 +539,67 @@ class Store:
         self, retry_after_seconds: float, *, now: datetime | None = None, spot: bool = False
     ) -> datetime | None:
         """Persist the server-mandated cooldown without overwriting poll hashes."""
-        delay = float(retry_after_seconds)
-        if not math.isfinite(delay) or delay <= 0:
-            return None
+        with _directory_lock(self.data_dir):
+            delay = float(retry_after_seconds)
+            if not math.isfinite(delay) or delay <= 0:
+                return None
+            state = self._read_poll_state_strict()
+            current = now or datetime.now(timezone.utc)
+            if current.tzinfo is None:
+                current = current.replace(tzinfo=timezone.utc)
+            proposed = current.astimezone(timezone.utc) + timedelta(seconds=delay)
+            key = "binance_spot_cooldown_until" if spot else "binance_cooldown_until"
+            existing_raw = state.get(key)
+            if existing_raw:
+                try:
+                    existing = datetime.fromisoformat(str(existing_raw))
+                    if existing.tzinfo is None:
+                        existing = existing.replace(tzinfo=timezone.utc)
+                    proposed = max(proposed, existing.astimezone(timezone.utc))
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"Invalid binance_cooldown_until in {self.poll_state_path}: {existing_raw!r}") from exc
+            state[key] = self._utc_iso(proposed)
+            state.setdefault("schema_version", 1)
+            state.setdefault("contracts", {})
+            self._write_poll_state(state)
+            return proposed
+
+    def telegram_cooldown_remaining(self, now: datetime | None = None) -> float:
+        """Remaining global bot Retry-After window; no state writes."""
         state = self._read_poll_state_strict()
-        current = now or datetime.now(timezone.utc)
-        if current.tzinfo is None:
-            current = current.replace(tzinfo=timezone.utc)
-        proposed = current.astimezone(timezone.utc) + timedelta(seconds=delay)
-        key = "binance_spot_cooldown_until" if spot else "binance_cooldown_until"
-        existing_raw = state.get(key)
-        if existing_raw:
+        if "telegram_retry_until" not in state:
+            return 0.0
+        until = self._telegram_deadline(state["telegram_retry_until"])
+        current = self._as_utc_datetime(now or datetime.now(timezone.utc))
+        return max(0.0, (until - current).total_seconds())
+
+    def record_telegram_cooldown(self, retry_after_seconds: float, now: datetime | None = None) -> datetime | None:
+        """Persist a monotonic global Retry-After deadline before future sends.
+
+        Never shorten an existing server-mandated window. An unrepresentable
+        finite long delay becomes a manual-review block, not a short retry.
+        """
+        try:
+            delay = float(retry_after_seconds)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Invalid Telegram Retry-After delay") from exc
+        if not math.isfinite(delay) or delay < 0:
+            raise ValueError("Invalid Telegram Retry-After delay")
+        with _directory_lock(self.data_dir):
+            state = self._read_poll_state_strict()
+            current = self._as_utc_datetime(now or datetime.now(timezone.utc))
             try:
-                existing = datetime.fromisoformat(str(existing_raw))
-                if existing.tzinfo is None:
-                    existing = existing.replace(tzinfo=timezone.utc)
-                proposed = max(proposed, existing.astimezone(timezone.utc))
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"Invalid binance_cooldown_until in {self.poll_state_path}: {existing_raw!r}") from exc
-        state[key] = self._utc_iso(proposed)
-        state.setdefault("schema_version", 1)
-        state.setdefault("contracts", {})
-        self._write_poll_state(state)
-        return proposed
+                proposed = current + timedelta(seconds=delay)
+            except OverflowError:
+                proposed = datetime.max.replace(tzinfo=timezone.utc)
+                log.warning("Telegram Retry-After exceeds representable UTC range; manual review required")
+            if "telegram_retry_until" in state:
+                proposed = max(proposed, self._telegram_deadline(state["telegram_retry_until"]))
+            elif delay == 0:
+                return None
+            state["telegram_retry_until"] = proposed.isoformat()
+            self._write_poll_state(state)
+            return proposed
 
     def symbol_history_is_current(self, symbol: str, *, contract_type: str) -> bool:
         """Whether a symbol was present in the latest committed universe snapshot."""
@@ -599,39 +673,40 @@ class Store:
         they do not alter the canonical source-data hash or scenario history.
         This also makes filtered symbols inspectable in the same durable log.
         """
-        snapshot_id = uuid.uuid4().hex
-        timestamp = self._utc_iso(fetched_at)
-        normalized_rows = [self._row_payload(row) for row in rows]
-        assessments = {
-            str(symbol).upper(): self._json_safe(dict(value))
-            for symbol, value in (quality_assessments or {}).items()
-            if isinstance(value, dict)
-        }
+        with _directory_lock(self.data_dir):
+            snapshot_id = uuid.uuid4().hex
+            timestamp = self._utc_iso(fetched_at)
+            normalized_rows = [self._row_payload(row) for row in rows]
+            assessments = {
+                str(symbol).upper(): self._json_safe(dict(value))
+                for symbol, value in (quality_assessments or {}).items()
+                if isinstance(value, dict)
+            }
 
-        # Write row records first. The manifest below is the commit marker; if the
-        # process stops mid-write, uncommitted rows are ignored by history queries.
-        # Assessment metadata is deliberately excluded from the canonical hash.
-        row_records = [{
-            "record_type": "market_row",
-            "snapshot_id": snapshot_id,
-            "symbol": row.get("symbol"),
-            "data": row,
-            **({"quality_assessment": assessments[str(row.get("symbol") or "").upper()]}
-               if str(row.get("symbol") or "").upper() in assessments else {}),
-        } for row in normalized_rows]
-        self._append_jsonl_many(self.market_rows_path, row_records)
+            # Write row records first. The manifest below is the commit marker; if the
+            # process stops mid-write, uncommitted rows are ignored by history queries.
+            # Assessment metadata is deliberately excluded from the canonical hash.
+            row_records = [{
+                "record_type": "market_row",
+                "snapshot_id": snapshot_id,
+                "symbol": row.get("symbol"),
+                "data": row,
+                **({"quality_assessment": assessments[str(row.get("symbol") or "").upper()]}
+                   if str(row.get("symbol") or "").upper() in assessments else {}),
+            } for row in normalized_rows]
+            self._append_jsonl_many(self.market_rows_path, row_records)
 
-        self._append_jsonl(self.snapshots_path, {
-            "record_type": "snapshot",
-            "snapshot_id": snapshot_id,
-            "fetched_at": timestamp,
-            "contract_type": contract_type,
-            "row_count": len(normalized_rows),
-            "snapshot_hash": self._canonical_snapshot(contract_type, normalized_rows),
-        })
-        self._manifests_cache = None
-        self._history_cache = None
-        return snapshot_id
+            self._append_jsonl(self.snapshots_path, {
+                "record_type": "snapshot",
+                "snapshot_id": snapshot_id,
+                "fetched_at": timestamp,
+                "contract_type": contract_type,
+                "row_count": len(normalized_rows),
+                "snapshot_hash": self._canonical_snapshot(contract_type, normalized_rows),
+            })
+            self._manifests_cache = None
+            self._history_cache = None
+            return snapshot_id
 
     def recent_symbol_history(
         self, symbol: str, limit: int = 24, *, contract_type: str | None = None
@@ -705,7 +780,7 @@ class Store:
             now = now.replace(tzinfo=timezone.utc)
         latest_at, latest_value = parsed[-1]
         age_seconds = (now.astimezone(timezone.utc) - latest_at).total_seconds()
-        if age_seconds < -300 or age_seconds > target_seconds + tolerance_seconds:
+        if age_seconds < 0 or age_seconds > target_seconds + tolerance_seconds:
             return None
         # A fresh, known non-positive latest reading terminates the sequence,
         # regardless of whether older samples were positive.
@@ -1059,20 +1134,21 @@ class Store:
         if outcome_as_of_1h_open_time_ms is not None:
             record["outcome_as_of_1h_open_time_ms"] = int(outcome_as_of_1h_open_time_ms)
         # Never append to an unreadable or incompatible notification journal.
-        self._current_notification_records()
-        cache_was_current = (
-            self._notification_cache is not None
-            and self._notification_cache_signature == self._notification_file_signature()
-        )
-        self._append_jsonl(self.notifications_path, record)
-        if cache_was_current:
-            # Keep the in-memory index warm: repeated notification_exists() calls
-            # in the same scan must not re-parse the complete JSONL after every append.
-            self._notification_cache.append(record)
-            self._notification_cache_signature = self._notification_file_signature()
-        else:
-            self._notification_cache = None
-            self._notification_cache_signature = None
+        with _directory_lock(self.data_dir):
+            self._current_notification_records()
+            cache_was_current = (
+                self._notification_cache is not None
+                and self._notification_cache_signature == self._notification_file_signature()
+            )
+            self._append_jsonl(self.notifications_path, record)
+            if cache_was_current:
+                # Keep the in-memory index warm: repeated notification_exists() calls
+                # in the same scan must not re-parse the complete JSONL after every append.
+                self._notification_cache.append(record)
+                self._notification_cache_signature = self._notification_file_signature()
+            else:
+                self._notification_cache = None
+                self._notification_cache_signature = None
 
         try:
             self._project_notification(record)
@@ -1310,6 +1386,12 @@ class Store:
         return self._read_hourly_jsonl(self.pre_send_rejections_dir,timestamp_field="rejected_at")
 
     def record_candidate_observation(self, record: dict[str, Any]) -> Path:
+        # Merge and prune take the same root lock. Protect the complete
+        # read/reconcile/rewrite, not only the final atomic file replacement.
+        with _directory_lock(self.data_dir):
+            return self._record_candidate_observation_locked(record)
+
+    def _record_candidate_observation_locked(self, record: dict[str, Any]) -> Path:
         """Persist one successful poll's 5-minute candidate/filters observation.
 
         This journal is deliberately separate from 4H strategy history: repeated
@@ -1601,8 +1683,43 @@ class Store:
         pre_send_rejections_retention_days: int = 90,
     ) -> dict[str, int]:
         """Compact expired JSONL history without changing retained observations."""
+        with _directory_lock(self.data_dir):
+            return self._prune_locked(
+                snapshot_retention_days=snapshot_retention_days, run_retention_days=run_retention_days,
+                notification_retention_days=notification_retention_days,
+                signal_evaluation_retention_days=signal_evaluation_retention_days,
+                signal_outcome_retention_days=signal_outcome_retention_days, isolate_analytics=isolate_analytics,
+                candidate_observation_retention_days=candidate_observation_retention_days,
+                universe_candles_retention_days=universe_candles_retention_days,
+                pre_send_rejections_retention_days=pre_send_rejections_retention_days,
+            )
+
+    def _prune_locked(
+        self, *, snapshot_retention_days, run_retention_days, notification_retention_days,
+        signal_evaluation_retention_days, signal_outcome_retention_days, isolate_analytics,
+        candidate_observation_retention_days, universe_candles_retention_days,
+        pre_send_rejections_retention_days,
+    ) -> dict[str, int]:
+        # The root lock now excludes concurrent append/merge. Never use a
+        # possibly stale pre-lock manifest cache to choose rows for deletion.
+        self._manifests_cache = None
+        self._history_cache = None
+        self._manifests_cache_signature = None
+        self._history_cache_signature = None
         # Validate critical lifecycle state before any retention rewrite.
         raw_notifications = self._current_notification_records()
+        # P1 PREPARED/terminal intent records are retained indefinitely. The
+        # notification journal is their durable lifecycle evidence; expiring a
+        # resolved ACTIVE/CANCELLED/reversal sequence would reclassify the old
+        # claim as unresolved and suppress every future fingerprint for that
+        # recipient/pair. Preserve the entire small lifecycle journal once P1
+        # intent collection begins rather than trying to infer its lineage.
+        # New claims acquire this same root lock, so the retention decision
+        # cannot race an intent created during pruning.
+        preserve_p1_lineage = any(
+            row.get("status") == "PREPARED" and row.get("state") in {"P1_ENTRY", "P1_CANCEL", "P1_REVERSAL"}
+            for row in ResearchHistory(self.data_dir).iter_deliveries()
+        )
         now = datetime.now(timezone.utc)
         snapshot_cutoff = now - timedelta(days=max(9, snapshot_retention_days))
         run_cutoff = now - timedelta(days=max(1, run_retention_days))
@@ -1624,14 +1741,17 @@ class Store:
         keep_ids = {str(item.get("snapshot_id")) for item in kept_manifests if item.get("snapshot_id")}
         all_rows = list(self._read_jsonl(self.market_rows_path))
         kept_rows = [item for item in all_rows if str(item.get("snapshot_id")) in keep_ids]
-        # Also discard orphan rows from a process interrupted before its snapshot
-        # manifest was committed, even when no retention deadline has elapsed.
-        if len(kept_rows) != len(all_rows):
-            self._rewrite_jsonl(self.market_rows_path, kept_rows)
-            self._history_cache = None
+        # Deletion reverses the insertion order: remove committed manifests
+        # first. A crash before row cleanup can only leave orphan rows, never
+        # a committed manifest pointing to missing data. Orphans are ignored
+        # by readers/merge and the next prune can safely remove them.
         if deleted_snapshots:
             self._rewrite_jsonl(self.snapshots_path, kept_manifests)
             self._manifests_cache = kept_manifests
+            self._manifests_cache_signature = self._file_signature(self.snapshots_path)
+            self._history_cache = None
+        if len(kept_rows) != len(all_rows):
+            self._rewrite_jsonl(self.market_rows_path, kept_rows)
             self._history_cache = None
 
         runs = list(self._read_jsonl(self.runs_path))
@@ -1729,16 +1849,17 @@ class Store:
                 continue
             if previous_at < marker_at:
                 protected_ids.add(id(item))
-        kept_notifications: list[dict[str, Any]] = []
-        for item in notifications:
-            try:
-                timestamp = datetime.fromisoformat(str(item["sent_at"]))
-                if timestamp.tzinfo is None:
-                    timestamp = timestamp.replace(tzinfo=timezone.utc)
-            except (KeyError, TypeError, ValueError):
-                continue
-            if timestamp >= notification_cutoff or id(item) in protected_ids:
-                kept_notifications.append(item)
+        kept_notifications: list[dict[str, Any]] = list(notifications) if preserve_p1_lineage else []
+        if not preserve_p1_lineage:
+            for item in notifications:
+                try:
+                    timestamp = datetime.fromisoformat(str(item["sent_at"]))
+                    if timestamp.tzinfo is None:
+                        timestamp = timestamp.replace(tzinfo=timezone.utc)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if timestamp >= notification_cutoff or id(item) in protected_ids:
+                    kept_notifications.append(item)
         deleted_notifications = len(raw_notifications) - len(kept_notifications)
         if deleted_notifications:
             self._rewrite_jsonl(self.notifications_path, kept_notifications)

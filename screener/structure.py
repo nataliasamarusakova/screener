@@ -207,11 +207,23 @@ def breakout_and_retest(
         return {"confirmed": False, "reason": "Invalid LONG pivot policy"}
     if not 0 < float(adverse_body_ratio) <= 1 or not 0 < float(adverse_close_position) < 0.5:
         return {"confirmed": False, "reason": "Invalid adverse retest candle thresholds"}
-    tolerance = volatility * max(0.0, float(atr_tolerance))
+    tolerance_factor = max(0.0, float(atr_tolerance))
     last_index = len(candles) - 1
     safe_retest_lookback = max(1, int(retest_lookback))
     earliest_retest = max(0, last_index - safe_retest_lookback + 1)
     stale_retest_result: dict[str, Any] | None = None
+    # A historical retest cannot be made valid (or invalid) by volatility
+    # observed on later candles.  ATR(candles) is still appropriate for the
+    # *current* extension/entry checks, but the touch must use ATR as of its
+    # own close.  ATR14 uses 14 true ranges plus the preceding close, so the
+    # last 15 candles at that index are equivalent to its entire prefix.
+    # Cache by index because several candidate pivots can inspect that bar.
+    retest_atrs: dict[int, float | None] = {last_index: volatility}
+
+    def retest_atr_at(index: int) -> float | None:
+        if index not in retest_atrs:
+            retest_atrs[index] = atr(candles[max(0, index - 14):index + 1])
+        return retest_atrs[index]
 
     def is_breakout_close(close: float, level: float) -> bool:
         return close > level if side == "LONG" else close < level
@@ -219,10 +231,15 @@ def breakout_and_retest(
     def is_invalidation_close(close: float, level: float) -> bool:
         return close < level if side == "LONG" else close > level
 
-    def retest_holds(candle: Candle, level: float) -> bool:
+    def retest_holds(index: int, level: float) -> bool:
+        candle = candles[index]
         close_position = _close_position(candle)
         if close_position is None:
             return False
+        retest_atr = retest_atr_at(index)
+        if retest_atr is None or not math.isfinite(retest_atr) or retest_atr <= 0:
+            return False
+        tolerance = retest_atr * tolerance_factor
         if side == "LONG":
             touched = candle.low <= level + tolerance and candle.low >= level - 2 * tolerance
             reaction = candle.close > candle.open or close_position >= 0.5
@@ -266,7 +283,7 @@ def breakout_and_retest(
                     breakout_idx = None
                     retest_idx = None
                     continue
-                if index > (breakout_idx if breakout_idx is not None else index) and retest_holds(candle, level):
+                if index > (breakout_idx if breakout_idx is not None else index) and retest_holds(index, level):
                     state = "VALID_RETEST"
                     retest_idx = index
                 continue
@@ -283,7 +300,7 @@ def breakout_and_retest(
                 state = "WAIT_BREAKOUT"
                 breakout_idx = None
                 retest_idx = None
-            elif (retest_holds(candle, level) and breakout_idx is not None
+            elif (retest_holds(index, level) and breakout_idx is not None
                   and index - breakout_idx <= safe_retest_lookback):
                 retest_idx = index
 
@@ -312,12 +329,18 @@ def breakout_and_retest(
             if extension_atr < 0 or extension_atr > max_extension_atr:
                 continue
             retest_age = max(0, last_index - retest_idx)
+            retest_atr = retest_atr_at(retest_idx)
+            # VALID_RETEST can be reached only through retest_holds().
+            assert retest_atr is not None and math.isfinite(retest_atr) and retest_atr > 0
+            retest_tolerance = retest_atr * tolerance_factor
             result_details = {
                 "side": side,
                 "level": level,
                 "pivot_open_time_ms": candles[pivot_idx].open_time_ms,
                 "atr14": volatility,
-                "tolerance": tolerance,
+                "retest_atr14": retest_atr,
+                "tolerance": retest_tolerance,
+                "retest_tolerance": retest_tolerance,
                 "breakout_open_time_ms": candles[breakout_idx].open_time_ms,
                 "retest_open_time_ms": candles[retest_idx].open_time_ms,
                 "retest_close_time_ms": candles[retest_idx].close_time_ms,

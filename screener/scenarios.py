@@ -506,7 +506,7 @@ def evaluate_scenarios(
     fresh_latest = False
     if history_times:
         latest_age = (reference_time.astimezone(timezone.utc) - history_times[-1]).total_seconds()
-        fresh_latest = -300.0 <= latest_age <= expected_seconds + tolerance_seconds
+        fresh_latest = 0.0 <= latest_age <= expected_seconds + tolerance_seconds
     history_ready = bool(spacing_ok and fresh_latest)
     initial = latest_three[0] if history_ready else None
     previous = latest_three[1] if history_ready else None

@@ -10,9 +10,9 @@ import uuid
 from copy import copy
 from time import monotonic
 from datetime import datetime, timezone, timedelta
-from typing import Any
+from typing import Any, Callable
 
-from . import __version__
+from . import VERSION
 from .binance import (
     BinanceClient, BinanceCooldownActiveError, BinanceScanAbortError,
     BinanceDataError, SpotDataError, SpotMarketClient,
@@ -40,7 +40,7 @@ from .structure import (
     scenario_invalidation,
 )
 from .telegram import (
-    TelegramClient, format_alert,
+    TelegramClient, PreparedTelegramMessage, format_alert,
     format_cancellation_message, format_reversal_message,
 )
 
@@ -1126,14 +1126,12 @@ def _record_shadow_exit_outcomes(
 
     probe_cache: dict[tuple[float, float, float | None, float | None], dict[str, Any]] = {}
     probe_bars_cache: dict[tuple[str, int], list[Candle]] = {}
-    probe_aborted = False
 
     def probe_5m(
         target_price: float, stop_price: float,
         be_price: float | None = None, target_2_price: float | None = None,
     ) -> dict[str, Any]:
-        nonlocal probe_aborted
-        if not resolve_ambiguous_with_5m or binance_client is None or probe_aborted:
+        if not resolve_ambiguous_with_5m or binance_client is None:
             return {}
         cache_key = (target_price, stop_price, be_price, target_2_price)
         if cache_key in probe_cache:
@@ -1154,15 +1152,11 @@ def _record_shadow_exit_outcomes(
                 target_2=target_2_price, bars_5m=probe_bars_cache[cache_key_1h],
                 expected_open_times=probe_expected_open_times,
             )
-        except BinanceScanAbortError as exc:
-            probe_aborted = True
-            if exc.retry_after_seconds is not None and exc.retry_after_seconds > 0:
-                try:
-                    store.record_binance_cooldown(exc.retry_after_seconds)
-                except Exception:
-                    log.exception("Could not persist Binance cooldown during 5m disambiguation")
-            log.warning("Optional 5m intrabar disambiguation stopped after Binance guard: %s", exc)
-            resolution, count = "BINANCE_ABORT", 0
+        except BinanceScanAbortError:
+            # Retry later from the same analytical cursor; a transport guard
+            # is not evidence that the historical price path is ambiguous.
+            # The outer service persists Retry-After and halts other futures IO.
+            raise
         payload = {"intrabar_5m_resolution": resolution, "intrabar_5m_bar_count": count}
         probe_cache[cache_key] = payload
         return dict(payload)
@@ -1510,6 +1504,9 @@ def _record_signal_progress(
         partial_hour = next((item for item in candles
                              if item.open_time_ms <= signal_opened_at_ms <= item.close_time_ms), None)
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        quote_origin = str(active.get("entry_reference_type") or "").startswith("BINANCE_USDM_BEST_")
+        first_post_open = (signal_opened_at_ms // 300_000 + 1) * 300_000
+        post_signal_remainder_expected = first_post_open < signal_hour_open_ms + 3_600_000
         if (partial_hour is None and signal_hour_open_ms > previous_as_of
                 and signal_hour_open_ms + 3_600_000 <= now_ms):
             prior_diag = store.latest_signal_outcome(
@@ -1528,9 +1525,10 @@ def _record_signal_progress(
                     "scenario": active.get("scenario_code"),
                     "direction": direction,
                     "signal_opened_at_ms": signal_opened_at_ms,
-                    "diagnostic_status": "DATA_GAP",
-                    "diagnostic_detail": "The 1H candle containing signal_opened_at_ms is absent from the closed-candle series; first-hour path cannot be reconstructed.",
-                    "expected_post_signal_5m_bars": max(0, (signal_hour_open_ms + 3_600_000 - ((signal_opened_at_ms // 300_000 + 1) * 300_000)) // 300_000),
+                    "diagnostic_status": "DATA_GAP" if post_signal_remainder_expected else "NO_POST_SIGNAL_5M_REMAINDER",
+                    "diagnostic_detail": ("The 1H candle containing signal_opened_at_ms is absent from the closed-candle series; first-hour path cannot be reconstructed."
+                        if post_signal_remainder_expected else "Signal opened in the final 5m bucket; no later 5m bar exists in its hour."),
+                    "expected_post_signal_5m_bars": max(0, (signal_hour_open_ms + 3_600_000 - first_post_open) // 300_000),
                 })
         if (partial_hour is not None and partial_hour.open_time_ms > previous_as_of
                 and partial_hour.close_time_ms <= int(datetime.now(timezone.utc).timestamp() * 1000)):
@@ -1620,6 +1618,39 @@ def _record_signal_progress(
             and candle is not partial_hour
         )
         new_candles.sort(key=lambda item: item.open_time_ms)
+        # A first-hour data gap in a quote-origin observation cannot be
+        # bypassed: doing so could convert a real stop into a later target.
+        if (quote_origin and previous_as_of < signal_hour_open_ms
+                and post_signal_remainder_expected and partial_hour_bars is None):
+            continue
+        if not new_candles:
+            continue
+        # Advance only through consecutive closed hours. If a middle hour
+        # is absent, retain the cursor and retry when the source fills the gap.
+        # The previous OPEN records remain valid; no later model terminal or
+        # cumulative MFE/MAE may be imputed from an incomplete path.
+        expected = (previous_as_of + 3_600_000 if previous else
+                    signal_hour_open_ms if partial_hour_bars is not None else
+                    signal_hour_open_ms + 3_600_000 if quote_origin else
+                    new_candles[0].open_time_ms)
+        prefix = []
+        for candle in new_candles:
+            if candle.open_time_ms < expected:
+                continue
+            if candle.open_time_ms != expected:
+                store.record_signal_outcome({
+                    "signal_id":signal_id, "outcome_event":"SIGNAL_PROGRESS_DIAGNOSTIC",
+                    "evaluation_horizon":"LIVE", "exit_model_version":"HOURLY_CONTINUITY_V2",
+                    "as_of_1h_open_time_ms":expected,
+                    "event_at":datetime.fromtimestamp((expected + 3_600_000)/1000,tz=timezone.utc).isoformat(),
+                    "symbol":symbol, "scenario":active.get("scenario_code"), "direction":direction,
+                    "diagnostic_status":"DATA_GAP", "diagnostic_detail":"Missing 1H candle; later outcomes deferred pending backfill.",
+                    "next_observed_1h_open_time_ms":candle.open_time_ms,
+                })
+                break
+            prefix.append(candle)
+            expected += 3_600_000
+        new_candles = prefix
         if not new_candles:
             continue
 
@@ -2258,6 +2289,9 @@ def _pre_send_price_guard(
     """
     technical = result.technical or {}
     result.technical = dict(technical)
+    for field in ("pre_send_delivery_market_price", "pre_send_delivery_market_price_at_ms",
+                  "pre_send_delivery_market_price_source", "pre_send_delivery_spread_bps"):
+        result.technical.pop(field, None)
     attempt_at = datetime.now(timezone.utc)
     attempt_ms = int(attempt_at.timestamp() * 1000)
     checks = []
@@ -2415,7 +2449,7 @@ def _pre_send_price_guard(
     decision = {"decision_id":uuid.uuid4().hex,"attempted_at":attempt_at.isoformat(),
                 "decision_status":"REJECT" if failures else "PASS",
                 "symbol":result.symbol,"scenario":result.scenario,"scenario_code":scenario_code,"direction":direction,
-                "strategy_version":__version__,"config_hash":hashlib.sha256(json.dumps(getattr(settings,"p1",{}),sort_keys=True,default=str).encode()).hexdigest(),
+                "strategy_version":VERSION,"config_hash":hashlib.sha256(json.dumps(getattr(settings,"p1",{}),sort_keys=True,default=str).encode()).hexdigest(),
                 "source_poll_at":fetched_at.isoformat() if fetched_at is not None else None,
                 "source_market":technical.get("source_row_at_decision") or market,
                 "evaluated_market":market,"source_poll_hash":technical.get("source_poll_hash"),
@@ -2443,6 +2477,8 @@ def _pre_send_price_guard(
     snapshot_already_opened = isinstance(technical.get("signal_opened_at_ms"),int)
     result.technical["pre_send_delivery_market_price"]=float(current_price)
     result.technical["pre_send_delivery_market_price_at_ms"]=price_observed_at_ms
+    result.technical["pre_send_delivery_market_price_source"]=price_source
+    result.technical["pre_send_delivery_spread_bps"]=spread_bps
     if not snapshot_already_opened:
         result.technical["pre_send_market_price"]=float(current_price)
         result.technical["pre_send_market_price_source"]=price_source
@@ -2464,7 +2500,7 @@ def _persist_decision_attempt(store, result, event_key, recipient_key, contract_
         result.technical["decision_evidence_status"]="PERSISTED" if stored else "DUPLICATE"
     except Exception:
         result.technical["decision_evidence_status"]="MISSING"
-        log.exception("Decision audit write unavailable; notification lifecycle continues")
+        log.exception("Decision audit write unavailable")
 
 
 def _has_required_confirmation(result: ScenarioResult, row: EnrichedRow) -> bool:
@@ -2575,7 +2611,7 @@ def _signal_entry_metadata(
         "pre_send_market_price_source": str(technical.get("pre_send_market_price_source") or "COINALYZE_SCRAPE_SNAPSHOT") if observed_price is not None else None,
         "pre_send_spread_bps": technical.get("pre_send_spread_bps"),
         "entry_reference_1h_open_time_ms": int(open_time) if isinstance(open_time, int) else None,
-        "strategy_version": __version__,
+        "strategy_version": VERSION,
     }
     metadata.update({
         "shadow_maker_fee_bps": float(settings.maker_fee_bps),
@@ -2671,6 +2707,22 @@ def _signal_open_telemetry(
     telemetry["decision_evidence_status"]=technical.get("decision_evidence_status","MISSING")
     telemetry["source_poll_hash"]=decision.get("source_poll_hash")
     telemetry["source_poll_at"]=decision.get("source_poll_at")
+    # The original entry reference is intentionally immutable across recipients.
+    # Record the actual delivery quote and exact payload independently so that
+    # a later recipient/retry cannot be misreported as using the original book.
+    for source_key, output_key in (
+        ("pre_send_delivery_market_price", "delivery_market_price_at_post"),
+        ("pre_send_delivery_market_price_at_ms", "delivery_quote_event_ms"),
+        ("pre_send_delivery_market_price_source", "delivery_quote_source"),
+        ("pre_send_delivery_spread_bps", "delivery_spread_bps"),
+    ):
+        if source_key in technical:
+            telemetry[output_key] = technical[source_key]
+    for key in ("best_bid", "best_ask", "executable_exit_quote", "transport_message_sha256"):
+        if key in decision:
+            telemetry[f"delivery_{key}"] = decision[key]
+    if isinstance(technical.get("delivery_post_attempts"), list):
+        telemetry["delivery_post_attempts"] = list(technical["delivery_post_attempts"])
 
     # Signed movement from the last closed 1H close to the executable pre-send
     # quote, normalized by the current invalidation distance. Positive means
@@ -2833,6 +2885,41 @@ def _usable_hour(last):
             and type(price) in (int, float) and math.isfinite(price) and price > 0)
 
 
+def _first_invalidation_open(
+    last_closed_1h: dict[str, Any], active: dict[str, Any],
+    candles_1h: list[Candle] | None = None,
+) -> int | None:
+    """Find the earliest verified post-signal 1H close crossing the level."""
+    level = active.get("invalidation_level")
+    direction = str(active.get("direction") or "").upper()
+    if (type(level) not in (int, float) or not math.isfinite(level)
+            or level <= 0 or direction not in {"LONG", "SHORT"}
+            or not _usable_hour(last_closed_1h)):
+        return None
+    opened = active.get("signal_opened_at_ms")
+    anchor = active.get("entry_reference_1h_open_time_ms")
+    last_open = last_closed_1h["open_time_ms"]
+    last_close_ms = last_closed_1h["close_time_ms"]
+    if isinstance(opened, int) and last_close_ms <= opened:
+        return None
+    def crossed(close):
+        return close < level if direction == "LONG" else close > level
+
+    if isinstance(anchor, int) and candles_1h:
+        for candle in sorted(candles_1h, key=lambda x: x.open_time_ms):
+            if isinstance(opened, int) and candle.close_time_ms <= opened:
+                continue
+            if candle.close_time_ms > last_close_ms or candle.open_time_ms <= anchor:
+                continue
+            if candle.close_time_ms - candle.open_time_ms != 3_599_999:
+                continue
+            if type(candle.close) not in (int, float) or not math.isfinite(candle.close) or candle.close <= 0:
+                continue
+            if crossed(candle.close):
+                return candle.open_time_ms
+    return last_open if crossed(last_closed_1h["close"]) else None
+
+
 def _event_invalidated(
     last_closed_1h: dict[str, Any], active: dict[str, Any],
     candles_1h: list[Candle] | None = None,
@@ -2840,41 +2927,357 @@ def _event_invalidated(
     level = active.get("invalidation_level")
     direction = str(active.get("direction") or "").upper()
     close = last_closed_1h.get("close")
-    close_ms = last_closed_1h.get("close_time_ms")
     if type(level) not in (int, float) or not math.isfinite(level) or level <= 0:
-        return False, None, float(close) if type(close) in (int, float) else None
+        return False, None, float(close) if type(close) in (int,float) else None
     if direction not in {"LONG", "SHORT"} or not _usable_hour(last_closed_1h):
         return False, float(level), None
+    breach_open = _first_invalidation_open(last_closed_1h, active, candles_1h)
+    if breach_open is not None:
+        breach = next((c for c in (candles_1h or []) if c.open_time_ms == breach_open), None)
+        return True, float(level), float(breach.close if breach is not None else close)
+    return False, float(level), float(close)
 
-    anchor = active.get("entry_reference_1h_open_time_ms")
-    opened = active.get("signal_opened_at_ms")
-    if isinstance(opened, int) and close_ms <= opened:
-        return False, float(level), float(close)
-    if isinstance(anchor, int) and candles_1h:
-        # Check every closed 1H candle after the saved entry anchor. Looking only
-        # at the latest candle can miss a level breach during a data/API gap.
-        for candle in candles_1h:
-            if isinstance(opened, int) and candle.close_time_ms <= opened:
-                continue
-            if candle.close_time_ms > close_ms or candle.open_time_ms <= anchor:
-                continue
-            if candle.close_time_ms - candle.open_time_ms != 60 * 60_000 - 1:
-                continue
-            if type(candle.close) not in (int, float) or not math.isfinite(candle.close) or candle.close <= 0:
-                continue
-            crossed = candle.close < level if direction == "LONG" else candle.close > level
-            if crossed:
-                return True, float(level), float(candle.close)
-
-    crossed = close < level if direction == "LONG" else close > level
-    return bool(crossed), float(level), float(close)
 
 
 def _send_one(
-    telegram: TelegramClient, message: str, chat_id: str,
+    telegram: TelegramClient, message: str | None, chat_id: str,
+    *, prepare: Callable[[str, int], PreparedTelegramMessage] | None = None,
 ) -> dict[str, Any]:
-    delivery = telegram.send(message, chat_ids=[chat_id])
-    return delivery[0] if delivery else {"chat_id": chat_id, "sent": False, "error": "No delivery response"}
+    if prepare is None:
+        delivery = telegram.send(message, chat_ids=[chat_id])
+    else:
+        prepared_sender = getattr(telegram, "send_prepared", None)
+        if callable(prepared_sender):
+            delivery = prepared_sender(prepare, chat_ids=[chat_id])
+        else:
+            # Backward compatibility for single-send offline/test doubles.
+            # The concrete production TelegramClient always has send_prepared
+            # and owns pacing/retry. Never use a pre-rendered entry message.
+            prepared = prepare(str(chat_id), 1)
+            reason = prepared.reason if prepared.text is None else (
+                prepared.validate() if prepared.validate is not None else None
+            )
+            if prepared.text is None or reason is not None:
+                return {
+                    "chat_id": chat_id, "sent": False, "delivery_unknown": False,
+                    "permanent_failure": False, "suppressed": True,
+                    "reason": reason or "PRE_SEND_PRICE_GUARD",
+                    "processing_error": prepared.processing_error, "post_attempts": [],
+                }
+            post_started = int(datetime.now(timezone.utc).timestamp() * 1000)
+            delivery = telegram.send(prepared.text, chat_ids=[chat_id])
+            if delivery:
+                delivery[0] = {
+                    **delivery[0],
+                    "post_attempts": [{
+                        "attempt": 1, "post_started_at_ms": post_started,
+                        "payload_sha256": hashlib.sha256(prepared.text.encode("utf-8")).hexdigest(),
+                        "decision_id": prepared.decision_id,
+                        "outcome": (
+                            "SENT" if delivery[0].get("sent") else
+                            "DELIVERY_UNKNOWN" if delivery[0].get("delivery_unknown") else "REJECTED"
+                        ),
+                    }],
+                }
+    return delivery[0] if delivery else {
+        "chat_id": chat_id, "sent": False, "delivery_unknown": True,
+        "error": "No delivery response; POST outcome unknown",
+    }
+
+
+def _record_guard_rejection(
+    store: Store, result: ScenarioResult, event_key: str, recipient_key: str,
+    contract_type: str, *, reversal: bool,
+) -> None:
+    rejection = (result.technical or {}).get("pre_send_guard_rejection") or {}
+    last_closed = (result.technical or {}).get("last_closed_1h") or {}
+    try:
+        store.record_pre_send_rejection({
+            **dict(rejection),
+            "contract_type": str(contract_type).upper(),
+            "event_key": event_key,
+            "recipient_key": recipient_key,
+            "is_reversal": reversal,
+            "decision_evidence_status": result.technical.get("decision_evidence_status"),
+            "last_closed_1h_open_time_ms": last_closed.get("open_time_ms"),
+        })
+    except Exception as exc:
+        log.warning("Could not persist pre-send rejection for %s: %s", result.symbol, exc)
+
+
+def _p1_unresolved_pair(history, store, recipient, symbol, contract):
+    """Block other fingerprints while a previous potentially delivered claim lacks lifecycle evidence."""
+    recipient_hash = recipient.removeprefix("hmac-sha256:")
+    local = set()
+    for row in store._current_notification_records():
+        if row.get("recipient_key") != recipient or str(row.get("contract_type") or "").upper() != contract:
+            continue
+        if row.get("delivery_status") not in {"SENT", "UNKNOWN"}:
+            continue
+        keys = [str(row.get("event_key") or "")]
+        if row.get("event_state") == "CANCELLED":
+            keys += [f"CANCEL|{key}" for key in row.get("related_event_keys") or []]
+        local.update(hashlib.sha256(f"{contract}|{key}".encode()).hexdigest() for key in keys if key)
+    claims = {}
+    terminals = {}
+    for row in history.iter_deliveries():
+        if row.get("status") == "PREPARED":
+            intent = row.get("intent") or {}
+            if (row.get("recipient_hash") == recipient_hash and row.get("symbol") == str(symbol).upper()
+                    and str(row.get("state") or "").startswith("P1_") and intent.get("contract_type") == contract):
+                claims[row["delivery_id"]] = intent.get("event_key_sha256")
+        else:
+            terminals[row["delivery_id"]] = row.get("status")
+    return [did for did,base in claims.items() if terminals.get(did) != "REJECT" and base not in local]
+
+
+class _P1Intent:
+    """Durable claim for one P1 recipient/event; no execution is inferred."""
+
+    def __init__(self, store, settings, recipient_key, symbol, direction, state, contract_type, event_key):
+        from .history import ResearchHistory
+        self.history = ResearchHistory(store.data_dir)
+        self.store = store
+        self.settings = settings
+        self.recipient = recipient_key
+        self.symbol = symbol
+        self.direction = str(direction).upper()
+        self.state = state
+        self.contract = str(contract_type).upper()
+        self.base = hashlib.sha256(f"{self.contract}|{event_key}".encode()).hexdigest()
+        self.claimed = None
+        self.remote_ready = False
+
+    def claim(self, message, decision):
+        if self.claimed is not None:
+            return None if self.remote_ready else "P1_PREPARE_UNCONFIRMED"
+        from .history import delivery_identity
+        try:
+            unresolved = _p1_unresolved_pair(self.history,self.store,self.recipient,self.symbol,self.contract)
+        except Exception:
+            log.exception("P1 pair claims unavailable; refusing POST")
+            return "P1_PREPARE_UNCONFIRMED"
+        if unresolved:
+            log.warning("P1_PRIOR_CLAIM_MANUAL_REVIEW symbol=%s contract=%s action=%s claims=%s", self.symbol,self.contract,self.state,",".join(unresolved))
+            return "P1_PRIOR_CLAIM_MANUAL_REVIEW"
+        for generation in range(3):
+            episode = self.base if generation == 0 else hashlib.sha256(f"{self.base}|{generation}".encode()).hexdigest()
+            did = delivery_identity(self.recipient, self.symbol, self.direction, self.state, episode)
+            prior = self.history.delivery_record(did)
+            if prior is not None:
+                if prior.get("status") == "REJECT" and prior.get("reason") == "P1_RETRYABLE_NOT_DELIVERED":
+                    continue
+                log.warning("P1_PRIOR_CLAIM_MANUAL_REVIEW symbol=%s contract=%s action=%s claim=%s status=%s", self.symbol,self.contract,self.state,did,prior.get("status"))
+                return "P1_PRIOR_CLAIM_MANUAL_REVIEW"
+            intent = {"event_key_sha256":self.base, "contract_type":self.contract,
+                      "generation": generation, "action":self.state, "decision_id":decision["decision_id"],
+                      "message_sha256":hashlib.sha256(message.encode("utf-8")).hexdigest()}
+            poll_hash = decision.get("source_poll_hash")
+            if isinstance(poll_hash,str) and len(poll_hash)==64 and all(c in "0123456789abcdef" for c in poll_hash):
+                intent["source_poll_hash"] = poll_hash
+            if self.state != "P1_CANCEL":
+                intent["quote_event_ms"] = decision.get("quote_event_ms")
+                intent["entry_reference"] = decision.get("market_price")
+            try:
+                self.claimed = self.history.prepare_delivery(self.recipient,self.symbol,self.direction,self.state,episode,
+                    prepared_at=datetime.now(timezone.utc),clock_id=None,intent=intent)
+            except Exception:
+                log.exception("P1 local reservation failed; refusing POST")
+                return "P1_PREPARE_UNCONFIRMED"
+            if self.claimed is None:
+                return "P1_PRIOR_CLAIM_MANUAL_REVIEW"
+            if getattr(self.settings,"research_git_durability",False):
+                from .research_git import persist_prepared
+                try:
+                    self.remote_ready = bool(persist_prepared(self.history,self.claimed))
+                except Exception:
+                    log.exception("P1 remote reservation failed; refusing POST")
+                if not self.remote_ready:
+                    return "P1_PREPARE_UNCONFIRMED"
+            else:
+                self.remote_ready = True
+            return None
+        return "P1_RETRY_GENERATIONS_EXHAUSTED"
+
+    def finish(self, delivery):
+        if self.claimed is None or not self.remote_ready:
+            return
+        posts = delivery.get("post_attempts") or []
+        safe_posts = [{k:v for k,v in row.items() if k != "decision_id"} for row in posts if isinstance(row,dict)]
+        if delivery.get("sent") is True:
+            status, reason = "SENT", "TELEGRAM_ACCEPTED"
+        elif delivery.get("delivery_unknown"):
+            status, reason = "UNKNOWN", "TELEGRAM_DELIVERY_UNKNOWN"
+        else:
+            status = "REJECT"
+            # Only explicit transport rejections certify non-delivery.
+            safe = all(row.get("outcome") in {"RATE_LIMIT_NOT_DELIVERED","CONNECT_TIMEOUT_NOT_DELIVERED"} for row in posts)
+            reason = "P1_RETRYABLE_NOT_DELIVERED" if safe and not delivery.get("permanent_failure") else "P1_REJECTED_NO_RETRY"
+        try:
+            self.history.finish_delivery(self.claimed,status,completed_at=datetime.now(timezone.utc),reason=reason,
+                evidence={"post_attempts":safe_posts})
+        except Exception:
+            log.exception("P1 terminal reservation record failed; manual review required: %s", self.claimed)
+
+
+def _p1_claim_rejection(reason):
+    return PreparedTelegramMessage(None,reason=reason,processing_error=False)
+
+
+def _p1_manual_review_reason(reason: Any) -> bool:
+    return isinstance(reason, str) and reason in {
+        "P1_PRIOR_CLAIM_MANUAL_REVIEW", "P1_PREPARE_UNCONFIRMED",
+        "P1_RETRY_GENERATIONS_EXHAUSTED",
+    }
+
+
+def _manual_review_notification_count(outcomes: list[dict[str, Any]]) -> int:
+    return sum(
+        1 for outcome in outcomes
+        if outcome.get("manual_review_required") is True
+        or _p1_manual_review_reason(outcome.get("reason"))
+    )
+
+
+def _guarded_cancellation(telegram,chat_id,message,settings,store,active,recipient_key,contract_type,*,live):
+    if not live:
+        return _send_one(telegram,message,chat_id)
+    symbol = str(active.get("event_group") or "").split("|",1)[0]
+    intent = _P1Intent(store,settings,recipient_key,symbol,str(active["direction"]),"P1_CANCEL",contract_type,
+                       f"CANCEL|{active['event_key']}")
+    decision = {"decision_id":uuid.uuid4().hex}
+    def prepare(_chat,_attempt):
+        reason = intent.claim(message,decision)
+        if reason:
+            return _p1_claim_rejection(reason)
+        return PreparedTelegramMessage(message,decision_id=decision["decision_id"])
+    delivery = _send_one(telegram,None,chat_id,prepare=prepare)
+    intent.finish(delivery)
+    return delivery
+
+
+def _guarded_delivery(
+    telegram: TelegramClient, chat_id: str, result: ScenarioResult, row: EnrichedRow,
+    settings: Settings, store: Store, event_key: str, recipient_key: str,
+    contract_type: str, *, reversal: bool,
+    binance_client: BinanceClient | None, fetched_at: datetime | None,
+    message_builder: Callable[[], str], intent_event_key: str | None = None,
+) -> dict[str, Any]:
+    """Run quote and full entry guard *after* Telegram pacing, for each POST."""
+
+    live = binance_client is not None or fetched_at is not None
+    intent = _P1Intent(store,settings,recipient_key,result.symbol,result.direction,
+        "P1_REVERSAL" if reversal else "P1_ENTRY",contract_type,intent_event_key or event_key) if live else None
+
+    def prepare(_chat_id: str, attempt: int) -> PreparedTelegramMessage:
+        guard_passed = _pre_send_price_guard(
+            result, row, settings, binance_client=binance_client, fetched_at=fetched_at,
+        )
+        decision = (result.technical or {}).get("pre_send_decision")
+        if isinstance(decision, dict):
+            decision["transport_attempt_number"] = attempt
+            decision["transport_preflight_status"] = "PASSED" if guard_passed else "REJECTED"
+        if not guard_passed:
+            _persist_decision_attempt(store, result, event_key, recipient_key, contract_type, reversal=reversal)
+            _record_guard_rejection(store, result, event_key, recipient_key, contract_type, reversal=reversal)
+            return PreparedTelegramMessage(None, reason="PRE_SEND_PRICE_GUARD")
+
+        try:
+            message = message_builder()
+        except (TypeError, ValueError):
+            if isinstance(decision, dict):
+                decision["transport_preflight_status"] = "FORMAT_REJECTED"
+            _persist_decision_attempt(store, result, event_key, recipient_key, contract_type, reversal=reversal)
+            log.exception("Cannot format confirmed signal %s %s", result.symbol, result.scenario)
+            return PreparedTelegramMessage(None, reason="MESSAGE_FORMAT_ERROR", processing_error=True)
+
+        if isinstance(decision, dict):
+            decision["transport_message_sha256"] = hashlib.sha256(message.encode("utf-8")).hexdigest()
+            decision["transport_message_text"] = message
+            decision["transport_prepared_at_ms"] = int(datetime.now(timezone.utc).timestamp() * 1000)
+        _persist_decision_attempt(store, result, event_key, recipient_key, contract_type, reversal=reversal)
+        if live and result.technical.get("decision_evidence_status") != "PERSISTED":
+            # Never initiate a live request without an auditable quote and
+            # exact prepared body. Offline fixtures may omit audit storage.
+            return PreparedTelegramMessage(None, reason="DECISION_EVIDENCE_UNAVAILABLE", processing_error=True)
+        if intent is not None:
+            reason = intent.claim(message,decision)
+            if reason:
+                return _p1_claim_rejection(reason)
+
+        def validate() -> str | None:
+            if not live:
+                return None
+            now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+            technical = result.technical or {}
+            quote_ms = technical.get("pre_send_delivery_market_price_at_ms")
+            reason = None
+            if type(quote_ms) is not int or not (-5000 <= now_ms - quote_ms <= 30000):
+                reason = "STALE_BINANCE_QUOTE_AT_POST"
+            cfg = (getattr(settings, "p1", None) or {}).get("structure", {})
+            if reason is None and fetched_at is not None:
+                source_ms = technical.get("coinalyze_sample_started_at_ms")
+                if type(source_ms) is not int:
+                    source_ms = int(fetched_at.timestamp() * 1000)
+                max_age = float(cfg.get("max_source_observation_age_seconds", 300.0))
+                if not (-5 <= (now_ms - source_ms) / 1000.0 <= max_age):
+                    reason = "STALE_COINALYZE_OBSERVATION_AT_POST"
+            if reason is None:
+                last_close_ms = (technical.get("last_closed_1h") or {}).get("close_time_ms")
+                long_a_quality = _scenario_code(result.scenario) == "LONG A" and cfg.get(
+                    "long_a_entry_quality_enabled", False
+                )
+                max_delay = float(cfg.get("long_a_max_entry_delay_minutes", 15.0) if long_a_quality
+                                  else cfg.get("pre_send_max_entry_delay_minutes", 45.0))
+                if type(last_close_ms) is not int or not (
+                    -0.5 <= (now_ms - last_close_ms) / 60_000.0 <= max_delay
+                ):
+                    reason = "ENTRY_DELAY_OUT_OF_RANGE_AT_POST"
+            if reason is None:
+                return None
+
+            # Disk I/O/payload formatting may have consumed the freshness
+            # budget after the guard. Record a distinct failed final check;
+            # never mutate the immutable evidence of an earlier POST.
+            rejected_at = datetime.now(timezone.utc).isoformat()
+            original = (technical.get("pre_send_decision") or {})
+            rejection = {
+                **original, "decision_id": uuid.uuid4().hex,
+                "parent_decision_id": original.get("decision_id"),
+                "attempted_at": rejected_at, "rejected_at": rejected_at,
+                "decision_status": "REJECT", "reason": reason,
+                "market_price_at_ms": quote_ms,
+                "transport_preflight_status": "SUPPRESSED_BEFORE_POST",
+                "guard_checks": list(original.get("guard_checks") or []) + [{
+                    "name": "final_post_freshness", "status": "FAIL", "reason": reason,
+                    "checked_at_ms": now_ms, "quote_event_ms": quote_ms,
+                }],
+            }
+            result.technical["pre_send_decision"] = Store._json_safe(rejection)
+            result.technical["pre_send_guard_rejection"] = Store._json_safe(rejection)
+            result.technical.pop("pre_send_guard_metrics", None)
+            guard_log.warning("PRE_SEND_GUARD_REJECTED %s", json.dumps(
+                Store._json_safe(rejection), ensure_ascii=False, sort_keys=True
+            ))
+            _persist_decision_attempt(store, result, event_key, recipient_key, contract_type, reversal=reversal)
+            _record_guard_rejection(store, result, event_key, recipient_key, contract_type, reversal=reversal)
+            return "PRE_SEND_PRICE_GUARD"
+
+        return PreparedTelegramMessage(
+            message, validate=validate,
+            decision_id=decision.get("decision_id") if isinstance(decision, dict) else None,
+        )
+
+    delivery = _send_one(telegram, None, chat_id, prepare=prepare)
+    if intent is not None:
+        intent.finish(delivery)
+    posts = delivery.get("post_attempts")
+    result.technical["delivery_post_attempts"] = list(posts) if isinstance(posts, list) else []
+    if posts:
+        result.technical["send_attempt_at_ms"] = posts[-1]["post_started_at_ms"]
+    else:
+        result.technical.pop("send_attempt_at_ms", None)
+    return delivery
 
 
 def _record_permanent_delivery_failure(
@@ -2906,6 +3309,74 @@ def _has_retryable_notification_failures(outcomes: list[dict[str, Any]]) -> bool
     return False
 
 
+def _persisted_exchange_pair(active: dict[str, Any]) -> str | None:
+    """Only the exact persisted Binance perpetual pair can invalidate an alert."""
+    value = active.get("pair")
+    if not isinstance(value, str):
+        return None
+    pair = value.upper()
+    if not pair.endswith("USDT") or not pair[:-4].isalnum():
+        return None
+    return pair
+
+
+def _exact_active_pair_context(active, symbol, technical_by_symbol, candles_by_symbol, candidate_technical=None):
+    """Return closed-candle evidence bound to the active alert's immutable pair.
+
+    A logical Coinalyze symbol may resolve to another Binance instrument later.
+    Only fallback to a logical-symbol candle cache when its explicit technical
+    pair matches the recorded exchange pair. Never infer a pair from a ticker.
+    """
+    pair = _persisted_exchange_pair(active)
+    if pair is None:
+        return {}, []
+    pair_technical = technical_by_symbol.get(pair) or {}
+    logical_technical = technical_by_symbol.get(symbol) or technical_by_symbol.get(str(symbol).upper()) or {}
+    for technical in (pair_technical, logical_technical, candidate_technical or {}):
+        if str(technical.get("binance_symbol") or "").upper() != pair or not technical.get("last_closed_1h"):
+            continue
+        candles = candles_by_symbol.get(pair)
+        # Exact pair keys are authoritative. Logical-keyed candles may only
+        # be associated with an explicitly matching logical technical record.
+        if candles is None and str(logical_technical.get("binance_symbol") or "").upper() == pair:
+            candles = candles_by_symbol.get(str(symbol).upper()) or candles_by_symbol.get(symbol)
+        if candles is None and not logical_technical and technical is candidate_technical:
+            # Candidate technical came from the same logical-keyed chart fetch.
+            candles = candles_by_symbol.get(str(symbol).upper()) or candles_by_symbol.get(symbol)
+        return technical, candles or []
+    return {}, []
+
+
+def _telegram_for_scan(settings, store):
+    """One bot-wide transport with cross-run Retry-After state.
+
+    Injected offline doubles may omit the persistence API; production Store
+    and TelegramClient always expose it. Corrupt/unreadable cooldown blocks
+    transport rather than guessing that the server permits delivery.
+    """
+    telegram = TelegramClient(settings.telegram_bot_token, settings.telegram_chat_ids)
+    configure = getattr(telegram, "configure_retry_after", None)
+    if callable(configure):
+        read = getattr(store, "telegram_cooldown_remaining", None)
+        persist = getattr(store, "record_telegram_cooldown", None)
+        if callable(read) and callable(persist):
+            try:
+                remaining = read()
+                configure(remaining, persist, defer_for_scan=remaining > 0)
+            except Exception:
+                log.error("Telegram persisted cooldown unavailable; refusing POST")
+                configure(1e12, None, defer_for_scan=True)
+                telegram.cooldown_state_unknown = True
+    return telegram
+
+
+def _telegram_deferred_fields(delivery):
+    if delivery.get("reason") in {"TELEGRAM_COOLDOWN", "TELEGRAM_COOLDOWN_PERSIST_FAILED"}:
+        return {"deferred": True, "reason": delivery["reason"],
+                "retry_after_seconds": delivery.get("retry_after_seconds")}
+    return {}
+
+
 def _collect_notifications(
     results: list[ScenarioResult],
     rows: list[EnrichedRow],
@@ -2919,12 +3390,13 @@ def _collect_notifications(
     technical_by_symbol: dict[str, dict[str, Any]] | None = None,
     candles_1h_by_symbol: dict[str, list[Candle]] | None = None,
     binance_client: BinanceClient | None = None,
+    telegram_client: TelegramClient | None = None,
 ) -> list[dict[str, Any]]:
     """Deliver new confirmations in a batch; cancellations/reversals as standalone messages."""
     by_symbol = {row.symbol: row for row in rows}
     technical_by_symbol = technical_by_symbol or {}
     candles_1h_by_symbol = candles_1h_by_symbol or {}
-    telegram = TelegramClient(settings.telegram_bot_token, settings.telegram_chat_ids)
+    telegram = telegram_client if telegram_client is not None else _telegram_for_scan(settings, store)
     actual_recipients = list(dict.fromkeys(str(item) for item in settings.telegram_chat_ids))
     recipient_to_chat = {
         key: chat_id
@@ -2992,8 +3464,22 @@ def _collect_notifications(
             # and the old setup's own persisted 1H invalidation level to be broken.
             # This prevents contradictory LONG/SHORT alerts while the old setup
             # is still structurally valid.
-            symbol_candles = candles_1h_by_symbol.get(symbol.upper()) or candles_1h_by_symbol.get(symbol) or []
-            if all(_event_invalidated(last_closed, active, symbol_candles)[0] for active in old_side_actives):
+            candidate_pair = str((candidate[0].technical or {}).get("binance_symbol") or "").upper()
+            if not candidate_pair or any(_persisted_exchange_pair(active) != candidate_pair for active in old_side_actives):
+                continue
+            # Reversal's new trigger and persisted old invalidation must
+            # belong to exactly the same exchange perpetual instrument.
+            if all(
+                _event_invalidated(
+                    (exact[0].get("last_closed_1h") or {}),
+                    active, exact[1],
+                )[0]
+                for active in old_side_actives
+                for exact in (_exact_active_pair_context(
+                    active, symbol, technical_by_symbol, candles_1h_by_symbol,
+                    candidate[0].technical,
+                ),)
+            ):
                 opposite_new.append(candidate)
         if not opposite_new:
             continue
@@ -3084,40 +3570,34 @@ def _collect_notifications(
             else:
                 old_scenario_label = old_codes[0] if old_codes else "предыдущий сценарий"
             pair = str((new_result.technical or {}).get("binance_symbol") or old_actives[0].get("pair") or symbol)
-            guard_passed = _pre_send_price_guard(
-                new_result, new_row, settings,
-                binance_client=binance_client, fetched_at=fetched_at,
+            delivery = _guarded_delivery(
+                telegram, recipient_to_chat[recipient_key], new_result, new_row,
+                settings, store, new_event_key, recipient_key, contract_type,
+                reversal=True, binance_client=binance_client, fetched_at=fetched_at, intent_event_key=reversal_key,
+                message_builder=lambda: format_reversal_message(
+                    pair, str(old_direction), old_scenario_label, new_direction, _scenario_code(new_result.scenario)
+                ),
             )
-            _persist_decision_attempt(store,new_result,new_event_key,recipient_key,contract_type,reversal=True)
-            if not guard_passed:
-                if not dry_run:
-                    rejection = (new_result.technical or {}).get("pre_send_guard_rejection") or {}
-                    last_closed = (new_result.technical or {}).get("last_closed_1h") or {}
-                    try:
-                        store.record_pre_send_rejection({
-                            **dict(rejection),
-                            "contract_type": str(contract_type).upper(),
-                            "event_key": new_event_key,
-                            "recipient_key": recipient_key,
-                            "is_reversal": True,
-                            "decision_evidence_status":new_result.technical.get("decision_evidence_status"),
-                            "last_closed_1h_open_time_ms": last_closed.get("open_time_ms"),
-                        })
-                    except Exception as exc:
-                        log.warning(
-                            "Could not persist pre-send reversal rejection for %s: %s",
-                            new_result.symbol, exc,
-                        )
-                outcomes.append({
-                    "type": "reversal", "symbol": symbol, "scenario":new_result.scenario,"sent": False,
-                    "suppressed": True, "reason": "PRE_SEND_PRICE_GUARD",
-                })
+            if delivery.get("suppressed"):
+                outcome = {
+                    "type": "reversal", "symbol": symbol, "scenario": new_result.scenario,
+                    "sent": False, "suppressed": True, "reason": delivery.get("reason"),
+                }
+                if _p1_manual_review_reason(delivery.get("reason")):
+                    outcome["manual_review_required"] = True
+                if delivery.get("processing_error") or str(delivery.get("reason", "")).startswith("P1_"):
+                    if delivery.get("processing_error"):
+                        outcome["processing_error"] = True
+                    pending_reversal_groups.update(
+                        (str(old.get("event_group") or ""), recipient_key) for old in old_actives
+                    )
+                outcomes.append(outcome)
+                if delivery.get("post_attempts") or delivery.get("processing_error") or str(delivery.get("reason", "")).startswith("P1_"):
+                    # Any previous POST in this case was explicitly rejected
+                    # (429/connect timeout); ambiguous delivery already exits.
+                    # Do not try another reversal after an actual attempt.
+                    break
                 continue
-            message = format_reversal_message(
-                pair, str(old_direction), old_scenario_label, new_direction, _scenario_code(new_result.scenario)
-            )
-            new_result.technical["send_attempt_at_ms"]=int(datetime.now(timezone.utc).timestamp()*1000)
-            delivery = _send_one(telegram, message, recipient_to_chat[recipient_key])
             if delivery.get("permanent_failure"):
                 _record_permanent_delivery_failure(
                     store, reversal_failure_key, recipient_key, contract_type, delivery
@@ -3140,6 +3620,9 @@ def _collect_notifications(
                 )
                 reversal_close_open_ms = (new_result.technical or {}).get("last_closed_1h", {}).get("open_time_ms")
                 for old in old_actives:
+                    exact_technical, symbol_candles = _exact_active_pair_context(
+                        old, symbol, technical_by_symbol, candles_1h_by_symbol, new_result.technical,
+                    )
                     old_group = str(old.get("event_group") or "")
                     store.record_notification(
                         f"{reversal_key}|OLD_STATE|{old_group}", delivery.get("message_id"), recipient_key=recipient_key,
@@ -3150,7 +3633,8 @@ def _collect_notifications(
                         contract_type=contract_type, delivery_status=delivery_status,
                         related_event_keys=[str(old.get("event_key") or "")],
                         outcome_as_of_1h_open_time_ms=(
-                            int(reversal_close_open_ms) if isinstance(reversal_close_open_ms, int) else None
+                            _first_invalidation_open(exact_technical.get("last_closed_1h") or {}, old, symbol_candles)
+                            or (int(reversal_close_open_ms) if isinstance(reversal_close_open_ms, int) else None)
                         ),
                     )
                     reversed_groups.add((old_group, recipient_key))
@@ -3169,7 +3653,8 @@ def _collect_notifications(
                 pending_reversal_groups.update(
                     (str(old.get("event_group") or ""), recipient_key) for old in old_actives
                 )
-            outcomes.append({"type": "reversal", "symbol": symbol, "sent": bool(delivery.get("sent")), "delivery": delivery})
+            outcomes.append({"type": "reversal", "symbol": symbol, "sent": bool(delivery.get("sent")), "delivery": delivery,
+                             **_telegram_deferred_fields(delivery)})
             break
 
     # Reconcile durable reversal markers independently of the current candidate
@@ -3309,17 +3794,17 @@ def _collect_notifications(
         if (group, recipient_key) in reversed_groups or (group, recipient_key) in pending_reversal_groups:
             continue
         current_result = results_by_group.get(group)
-        technical = (current_result.technical or {}) if current_result is not None else {}
-        if not technical.get("last_closed_1h"):
-            technical = technical_by_symbol.get(symbol, {})
+        technical, symbol_candles = _exact_active_pair_context(
+            active, symbol, technical_by_symbol, candles_1h_by_symbol,
+            (current_result.technical or {}) if current_result is not None else None,
+        )
         last = technical.get("last_closed_1h") or {}
         if not last:
-            # No current Coinalyze row is not proof of invalidation. Only a
-            # fresh closed Binance 1H candle crossing the persisted level can cancel.
+            # No exact-pair candle is proof of nothing; never substitute a
+            # current alias that resolves to a different Binance contract.
             continue
         close_time = last.get("close_time_ms")
         close_time = close_time if isinstance(close_time, int) else "unknown"
-        symbol_candles = candles_1h_by_symbol.get(symbol.upper()) or candles_1h_by_symbol.get(symbol) or []
         invalidated, level, _ = _event_invalidated(last, active, symbol_candles)
         if not invalidated or level is None:
             continue
@@ -3332,9 +3817,17 @@ def _collect_notifications(
             cancel_key, recipient_key=recipient_key, contract_type=active_contract_type
         ):
             continue
-        pair = str(active.get("pair") or technical.get("binance_symbol") or symbol)
+        pair = _persisted_exchange_pair(active)
+        if pair is None:
+            continue
         message = format_cancellation_message(pair, direction, _scenario_code(scenario), level)
-        delivery = _send_one(telegram, message, recipient_to_chat[recipient_key])
+        delivery = _guarded_cancellation(telegram,recipient_to_chat[recipient_key],message,settings,store,active,recipient_key,active_contract_type,
+            live=binance_client is not None or fetched_at is not None)
+        if delivery.get("suppressed"):
+            outcomes.append({"type":"cancellation","symbol":symbol,"sent":False,"suppressed":True,"reason":delivery.get("reason"),
+                **({"manual_review_required":True} if _p1_manual_review_reason(delivery.get("reason")) else {}),
+                **({"processing_error":True} if delivery.get("processing_error") else {})})
+            continue
         if delivery.get("permanent_failure"):
             _record_permanent_delivery_failure(
                 store, cancel_failure_key, recipient_key, active_contract_type, delivery
@@ -3349,11 +3842,12 @@ def _collect_notifications(
                 error=str(delivery.get("error") or "") or None,
                 related_event_keys=[str(active.get("event_key") or "")],
                 outcome_as_of_1h_open_time_ms=(
-                    last.get("open_time_ms") if isinstance(last.get("open_time_ms"), int) else None
+                    _first_invalidation_open(last, active, symbol_candles)
                 ),
             )
         if not delivery.get("permanent_failure"):
-            outcomes.append({"type": "cancellation", "symbol": symbol, "sent": bool(delivery.get("sent")), "delivery": delivery})
+            outcomes.append({"type": "cancellation", "symbol": symbol, "sent": bool(delivery.get("sent")), "delivery": delivery,
+                             **_telegram_deferred_fields(delivery)})
 
     # New confirmations are sent as separate Telegram posts, one signal per
     # message and recipient. An already ACTIVE group is never repeated because
@@ -3402,47 +3896,25 @@ def _collect_notifications(
     for recipient_key, items in normal_by_recipient.items():
         for result, row, identity in items:
             group, event_key, fingerprint, level = identity
-            guard_passed = _pre_send_price_guard(
-                result, row, settings,
-                binance_client=binance_client, fetched_at=fetched_at,
+            # One request per signal and recipient, with a new book quote and
+            # rebuilt text inside transport preflight on every actual attempt.
+            delivery = _guarded_delivery(
+                telegram, recipient_to_chat[recipient_key], result, row,
+                settings, store, event_key, recipient_key, contract_type,
+                reversal=False, binance_client=binance_client, fetched_at=fetched_at,
+                message_builder=lambda: format_alert(result, row, result.technical, fetched_at=fetched_at),
             )
-            _persist_decision_attempt(store,result,event_key,recipient_key,contract_type,reversal=False)
-            if not guard_passed:
-                if not dry_run:
-                    rejection = (result.technical or {}).get("pre_send_guard_rejection") or {}
-                    last_closed = (result.technical or {}).get("last_closed_1h") or {}
-                    try:
-                        store.record_pre_send_rejection({
-                            **dict(rejection),
-                            "contract_type": str(contract_type).upper(),
-                            "event_key": event_key,
-                            "recipient_key": recipient_key,
-                            "is_reversal": False,
-                            "decision_evidence_status":result.technical.get("decision_evidence_status"),
-                            "last_closed_1h_open_time_ms": last_closed.get("open_time_ms"),
-                        })
-                    except Exception as exc:
-                        log.warning("Could not persist pre-send rejection for %s: %s", result.symbol, exc)
-                outcomes.append({
+            if delivery.get("suppressed"):
+                outcome = {
                     "type": "confirmed_signal", "sent": False, "symbol": result.symbol,
-                    "scenario": result.scenario, "suppressed": True,
-                    "reason": "PRE_SEND_PRICE_GUARD",
-                })
+                    "scenario": result.scenario, "suppressed": True, "reason": delivery.get("reason"),
+                }
+                if delivery.get("processing_error"):
+                    outcome["processing_error"] = True
+                if _p1_manual_review_reason(delivery.get("reason")):
+                    outcome["manual_review_required"] = True
+                outcomes.append(outcome)
                 continue
-            try:
-                message = format_alert(result, row, result.technical, fetched_at=fetched_at)
-            except (TypeError, ValueError) as exc:
-                log.error("Cannot format confirmed signal %s %s: %s", result.symbol, result.scenario, exc)
-                outcomes.append({
-                    "type": "confirmed_signal", "sent": False, "symbol": result.symbol,
-                    "scenario": result.scenario, "processing_error": True, "error": str(exc),
-                })
-                continue
-
-            # One call to sendMessage per signal. Do not combine messages,
-            # prepend a batch heading, or place separator lines between signals.
-            result.technical["send_attempt_at_ms"]=int(datetime.now(timezone.utc).timestamp()*1000)
-            delivery = _send_one(telegram, message, recipient_to_chat[recipient_key])
             if delivery.get("permanent_failure"):
                 _record_permanent_delivery_failure(
                     store, event_key, recipient_key, contract_type, delivery
@@ -3484,6 +3956,7 @@ def _collect_notifications(
                 "symbol": result.symbol,
                 "scenario": result.scenario,
                 "delivery": delivery,
+                **_telegram_deferred_fields(delivery),
             })
     return outcomes
 
@@ -3512,7 +3985,8 @@ def _archive_universe_candles_1h(
         coinalyze_sym = row.symbol.upper()
         cached_candles = candles_1h_by_symbol.get(coinalyze_sym) or []
         pair = str((technical_by_symbol.get(coinalyze_sym) or {}).get("binance_symbol") or "").upper()
-        latest_candle: Candle | None = cached_candles[-1] if cached_candles else None
+        latest_candle: Candle | None = next((c for c in cached_candles
+            if c.open_time_ms == expected_open_ms and c.close_time_ms == expected_open_ms + 3_599_999), None)
         if latest_candle is None:
             try:
                 pair = pair or str(binance.resolve_symbol(coinalyze_sym) or "").upper()
@@ -3522,16 +3996,12 @@ def _archive_universe_candles_1h(
                     seen_pairs.add(pair)
                     continue
                 fetched = binance.fetch_candles(pair, "1h", limit=5, min_candles=1)
-                if fetched:
-                    latest_candle = fetched[-1]
-            except BinanceScanAbortError as exc:
-                if exc.retry_after_seconds is not None and exc.retry_after_seconds > 0:
-                    try:
-                        store.record_binance_cooldown(exc.retry_after_seconds)
-                    except Exception:
-                        log.exception("Could not persist Binance cooldown during universe candle archive")
-                log.warning("Universe 1H candle archive stopped after Binance guard: %s", exc)
-                break
+                latest_candle = next((c for c in fetched
+                    if c.open_time_ms == expected_open_ms and c.close_time_ms == expected_open_ms + 3_599_999), None)
+            except BinanceScanAbortError:
+                # The orchestrator owns cooldown persistence and marks the
+                # remainder of the optional Binance diagnostics aborted.
+                raise
             except Exception as exc:
                 log.warning(
                     "Universe 1H candle archive failed: coinalyze_symbol=%s binance_symbol=%s error_type=%s error=%s",
@@ -3571,8 +4041,33 @@ def _optional_terminal_progress(store, **kwargs):
         return []
 
 
+
+def _fetch_active_pair_history(binance, pair: str) -> tuple[dict[str, Any], list[Candle]]:
+    """One exact persisted USD-M contract, 1H history only, no entry features."""
+    # BinanceClient.resolve_symbol has a multiplier fallback for new universe
+    # candidates. That fallback must never reinterpret the price/invalidation
+    # level of a contract recorded in an existing notification.
+    resolve = getattr(binance, "resolve_symbol", None)
+    if callable(resolve) and str(resolve(pair) or "").upper() != pair:
+        raise BinanceDataError("Persisted Binance contract no longer resolves exactly")
+    candles = binance.fetch_candles(pair, "1h", 1000)
+    last = candles[-1] if candles else None
+    return {"binance_symbol":pair, "last_closed_1h": ({
+        "open_time_ms":last.open_time_ms, "close_time_ms":last.close_time_ms,
+        "open":last.open, "high":last.high, "low":last.low, "close":last.close,
+    } if last is not None else None)}, candles
+
+
+def _active_chart_usable(active, technical_by_symbol) -> bool:
+    symbol = str(active.get("event_group") or "").split("|",1)[0].upper()
+    pair = str(active.get("pair") or "").upper()
+    technical = technical_by_symbol.get(pair) or technical_by_symbol.get(symbol) or {}
+    return (not pair or technical.get("binance_symbol") == pair) and _usable_hour(technical.get("last_closed_1h"))
+
+
 def _maintain_active_positions_after_coinalyze_timeout(
-    settings: Settings, store: Store, *, dry_run: bool = False,
+    settings: Settings, store: Store, *, dry_run: bool = False, deadline: float | None = None,
+    telegram_client=None,
 ) -> dict[str, Any]:
     """Use Binance closed 1H candles only to monitor already ACTIVE alerts during a Coinalyze timeout."""
     if dry_run:
@@ -3595,45 +4090,48 @@ def _maintain_active_positions_after_coinalyze_timeout(
         http_proxy=settings.binance_http_proxy,
         vpn_enabled=settings.binance_vpn_enabled,
     )
-    symbols = sorted({
-        str(item.get("event_group") or "").split("|", 1)[0].upper()
-        for item in maintenance_states
-        if str(item.get("event_group") or "").split("|", 1)[0]
-    })
     technical_by_symbol: dict[str, dict[str, Any]] = {}
     candles_by_symbol: dict[str, list[Candle]] = {}
-    for symbol in symbols:
-        # Only the closed 1H series is needed for invalidation and progress;
-        # deliberately skip Coinalyze, 4H context, order book and entry analysis.
-        matching = [
-            item for item in maintenance_states
-            if str(item.get("event_group") or "").split("|", 1)[0].upper() == symbol
-        ]
-        resolved_pair = str((matching[0].get("pair") if matching else None) or symbol).upper()
-        try:
-            candles = binance.fetch_candles(resolved_pair, "1h", 1000)
-        except BinanceScanAbortError:
-            # The outer run_scan_once handler persists Retry-After cooldowns.
-            raise
-        except Exception as exc:
-            # A single bad market-data request must not suppress cancellation
-            # checks for other ACTIVE symbols in this maintenance pass.
-            log.warning(
-                "Coinalyze-timeout maintenance: Binance 1H fetch failed for %s (%s); continuing",
-                resolved_pair, type(exc).__name__,
-            )
-            continue
-        candles_by_symbol[symbol] = candles
-        candles_by_symbol[resolved_pair] = candles
-        last = candles[-1] if candles else None
-        technical_by_symbol[symbol] = {
-            "binance_symbol": resolved_pair,
-            "last_closed_1h": ({
-                "open_time_ms": last.open_time_ms,
-                "close_time_ms": last.close_time_ms,
-                "open": last.open, "high": last.high, "low": last.low, "close": last.close,
-            } if last is not None else None),
-        }
+    pairs_by_symbol: dict[str, set[str]] = {}
+    for item in maintenance_states:
+        symbol = str(item.get("event_group") or "").split("|",1)[0].upper()
+        if symbol:
+            pairs_by_symbol.setdefault(symbol,set()).add(str(item.get("pair") or symbol).upper())
+    persisted_pair_keys={pair for pairs in pairs_by_symbol.values() for pair in pairs}
+    budget = min(deadline, monotonic()+60.0) if deadline is not None else monotonic()+60.0
+    binance.optional_deadline = budget
+    try:
+        for symbol,pairs in sorted(pairs_by_symbol.items()):
+            for pair in sorted(pairs):
+                if monotonic() >= budget:
+                    break
+                if pair in technical_by_symbol:
+                    technical,candles=technical_by_symbol[pair],candles_by_symbol[pair]
+                else:
+                    try:
+                        technical,candles=_fetch_active_pair_history(binance,pair)
+                    except BinanceScanAbortError:
+                        raise
+                    except Exception as exc:
+                        log.warning("Coinalyze-timeout maintenance: Binance 1H fetch failed for %s (%s); continuing",
+                                    pair,type(exc).__name__)
+                        continue
+                    technical_by_symbol[pair]=technical
+                    candles_by_symbol[pair]=candles
+                if len(pairs)==1 and (symbol==pair or symbol not in persisted_pair_keys):
+                    technical_by_symbol[symbol]=technical
+                    candles_by_symbol[symbol]=candles
+    except BinanceScanAbortError:
+        # Preserve already verified cancellations even after a later pair
+        # aborts; no new Binance call from the incomplete pass.
+        if technical_by_symbol:
+            try:
+                _collect_notifications([],[],settings,store,False,False,
+                    technical_by_symbol=technical_by_symbol,candles_1h_by_symbol=candles_by_symbol,binance_client=binance,
+                    **({"telegram_client":telegram_client} if telegram_client is not None else {}))
+            except Exception as exc:
+                log.error("TIMEOUT_MAINTENANCE_INCOMPLETE_AFTER_BINANCE_ABORT: %s",type(exc).__name__)
+        raise
 
     # Empty results/rows prohibit new entries and reversals. _collect_notifications
     # still evaluates persisted ACTIVE states for their own 1H invalidation levels.
@@ -3642,11 +4140,9 @@ def _maintain_active_positions_after_coinalyze_timeout(
         technical_by_symbol=technical_by_symbol,
         candles_1h_by_symbol=candles_by_symbol,
         binance_client=binance,
+        **({"telegram_client":telegram_client} if telegram_client is not None else {}),
     )
-    cancellations_checked = sum(
-        1 for item in active_states
-        if _usable_hour(technical_by_symbol.get(str(item.get("event_group") or "").split("|", 1)[0].upper(), {}).get("last_closed_1h"))
-    )
+    cancellations_checked = sum(_active_chart_usable(item,technical_by_symbol) for item in active_states)
     scanner_cfg = settings.p1.get("scanner", {})
     progress_failed = False
     try:
@@ -3673,6 +4169,34 @@ def _maintain_active_positions_after_coinalyze_timeout(
         **({"progress_failed": True} if progress_failed else {}),
     }
 
+
+
+def _scan_telegram_status(telegram, notifications, research_notifications=(), *, dry_run=False):
+    """Expose delivery deferral separately from the market scan's health."""
+    if dry_run:
+        return {"telegram_status":"DRY_RUN","telegram_retry_after_seconds":None,
+                "telegram_next_eligible_at":None,"telegram_delivery_deferred":False}
+    if telegram is None:
+        return {"telegram_status":"NOT_CONFIGURED","telegram_retry_after_seconds":None,
+                "telegram_next_eligible_at":None,"telegram_delivery_deferred":False}
+    reasons={"TELEGRAM_COOLDOWN","TELEGRAM_COOLDOWN_PERSIST_FAILED"}
+    deferred=any(isinstance(item,dict) and (
+        item.get("deferred") or item.get("reason") in reasons
+        or (isinstance(item.get("delivery"),dict) and item["delivery"].get("reason") in reasons)
+    ) for item in [*notifications,*research_notifications])
+    read=getattr(telegram,"cooldown_remaining",None)
+    remaining=read() if callable(read) else 0.0
+    active=bool(deferred or getattr(telegram,"scan_cooldown_active",False) or remaining>0)
+    unknown=bool(getattr(telegram,"cooldown_state_unknown",False) or getattr(telegram,"_retry_persistence_failed",False))
+    next_at=None
+    if active and not unknown and remaining>0:
+        try:
+            next_at=(datetime.now(timezone.utc)+timedelta(seconds=remaining)).isoformat()
+        except OverflowError:
+            unknown=True
+    return {"telegram_status":"COOLDOWN_ACTIVE" if active else "READY",
+            "telegram_retry_after_seconds":remaining if active and not unknown else None,
+            "telegram_next_eligible_at":next_at,"telegram_delivery_deferred":deferred}
 
 def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[str, Any]:
     scan_started = monotonic()
@@ -3702,6 +4226,9 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
                 "skipping the scan to avoid extending an IP ban.",
                 retry_after_seconds=cooldown_remaining,
             )
+        telegram_shared = (_telegram_for_scan(settings,store)
+                           if not use_dry_run and getattr(settings,"telegram_bot_token",None)
+                           and getattr(settings,"telegram_chat_ids",None) else None)
         try:
             scrape, source_health = _fetch_with_flow_recovery(settings)
         except CoinalyzeError as exc:
@@ -3709,11 +4236,14 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
                        else "COINALYZE_INCOMPLETE_UNIVERSE" if isinstance(exc, IncompleteUniverseError)
                        else "COINALYZE_SOURCE_ERROR")
             maintenance = _maintain_active_positions_after_coinalyze_timeout(
-                settings, store, dry_run=use_dry_run,
+                settings, store, dry_run=use_dry_run, deadline=scan_started+225.0, telegram_client=telegram_shared,
             )
             delivery_retry = _has_retryable_notification_failures(maintenance.get("notifications", []))
+            manual_review_count = _manual_review_notification_count(maintenance.get("notifications", []))
+            maintenance["manual_review_required"] = manual_review_count > 0
+            maintenance["manual_review_count"] = manual_review_count
             incomplete = (maintenance["cancellations_checked"] < maintenance["active_positions"]
-                          or maintenance.get("progress_failed") or delivery_retry)
+                          or maintenance.get("progress_failed") or delivery_retry or manual_review_count > 0)
             status = f"{failure}_MAINTENANCE_PARTIAL" if incomplete else f"{failure}_MAINTENANCE_OK"
             if incomplete:
                 log.warning("%s: checked %s/%s active alerts", status,
@@ -3723,6 +4253,8 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
             return {
                 "status": status,
                 "retryable_delivery_failures": delivery_retry,
+                "manual_review_required": manual_review_count > 0,
+                "manual_review_count": manual_review_count,
                 "rows": 0,
                 "contract_type": "UNKNOWN",
                 "results": [],
@@ -3730,6 +4262,9 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
                 "alert_guard": f"{failure}_MAINTENANCE_ONLY",
                 "maintenance": maintenance,
                 "poll_state_updated": False,
+                **_scan_telegram_status(telegram_shared,maintenance.get("notifications",[]),dry_run=use_dry_run),
+                "diagnostics_status":"PARTIAL" if incomplete else "COMPLETE",
+                "native_outcomes_status":"NOT_ELIGIBLE",
             }
         source_degraded = source_health["status"] == "DEGRADED_FLOW"
         if source_degraded:
@@ -3766,6 +4301,19 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
             if use_dry_run
             else store.poll_unchanged(scrape.contract_type, scrape.rows)
         )
+        # Capture the entire observed roster before any optional Binance chart
+        # requests; research failure must not stop P1 lifecycle maintenance.
+        research_run = None
+        research_status = "DISABLED"
+        if getattr(settings, "research_enabled", True):
+            try:
+                from .research_runtime import observe as observe_research
+                research_run = observe_research(settings, scrape, source_health,
+                    store._canonical_snapshot(scrape.contract_type, scrape.rows), dry_run=use_dry_run, unchanged=unchanged)
+                research_status = research_run.evaluation.get("status", "UNKNOWN") if research_run else "UNAVAILABLE"
+            except Exception:
+                research_status = "OBSERVATION_ERROR"
+                log.exception("Research observation failed; research alerts blocked")
         snapshot_cfg = settings.p1.get("scenario", {})
         snapshot_interval_hours = float(snapshot_cfg.get("snapshot_interval_hours", 4.0))
         snapshot_tolerance_minutes = int(snapshot_cfg.get("snapshot_interval_tolerance_minutes", 10))
@@ -3818,11 +4366,15 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
         elif source_health["status"] == "RECOVERED_FLOW":
             stats.warnings.append("COINALYZE_FLOW_RECOVERED: F/S coverage returned")
         chart_selection = {}
-        candidate_symbols = _preliminary_candidate_symbols(
+        p1_enabled = getattr(settings, "p1_control_alerts_enabled", True)
+        # Disabling new P1 notifications must also remove their optional
+        # chart fetches from the research critical path. Non-chart evaluation
+        # continues below to preserve the control's diagnostic gate evidence.
+        candidate_symbols = (_preliminary_candidate_symbols(
             enriched, stats, settings, store, contract_type=scrape.contract_type,
             as_of=scrape.fetched_at, current_observations=current_observations,
             selection_diagnostics=chart_selection,
-        )
+        ) if p1_enabled else set())
         binance = BinanceClient(
             settings.binance_base_url,
             settings.binance_request_interval_sec,
@@ -3834,9 +4386,9 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
             if (key := _recipient_storage_key(str(chat_id), settings)) is not None
         ]
         active_states_before_scan = store.active_notification_states(
-            recipient_keys=recipient_keys, contract_type=scrape.contract_type
+            recipient_keys=recipient_keys
         )
-        terminal_pending=_optional_terminal_progress(store,recipient_keys=recipient_keys,contract_type=scrape.contract_type)
+        terminal_pending=_optional_terminal_progress(store,recipient_keys=recipient_keys)
         # Active notification event groups use Coinalyze symbols, while
         # their ``pair`` field stores the resolved Binance USD-M symbol.
         active_coinalyze_symbols = {
@@ -3845,16 +4397,73 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
             if str(item.get("event_group") or "").split("|", 1)[0]
         }
         terminal_symbols={str(item.get("event_group") or "").split("|",1)[0].upper() for item in terminal_pending}
-        candidate_symbols.update(terminal_symbols)
+        entry_candidate_symbols=set(candidate_symbols)
+        active_pairs_by_symbol: dict[str,set[str]]={}
+        for item in active_states_before_scan + terminal_pending:
+            symbol=str(item.get("event_group") or "").split("|",1)[0].upper()
+            pair=str(item.get("pair") or "").upper()
+            if symbol and pair:
+                active_pairs_by_symbol.setdefault(symbol,set()).add(pair)
+        persisted_pair_keys={pair for pairs in active_pairs_by_symbol.values() for pair in pairs}
+        candidate_symbols.update(active_coinalyze_symbols)
+        for symbol in active_coinalyze_symbols - terminal_symbols:
+            chart_selection.setdefault(symbol, {"status": "ACTIVE_MAINTENANCE"})
         for symbol in terminal_symbols:
             chart_selection[symbol]={"status":"TERMINAL_PROGRESS_PENDING"}
         chart_started = monotonic()
+        # Operational deadlines, not signal thresholds: keep time for journal
+        # persistence and fresh quotes after the P1 chart pass. Honor both the
+        # scan's wall budget and the source-age budget; these do not replace
+        # the final post freshness check.
+        source_age = max(0.0, (datetime.now(timezone.utc) -
+            (scrape.sample_started_at or scrape.fetched_at)).total_seconds())
+        source_max_age = min(300.0, float(settings.p1.get("structure", {}).get(
+            "max_source_observation_age_seconds", 300.0)))
+        source_remaining = max(0.0, source_max_age - source_age)
+        chart_deadline = min(scan_started + 180.0, chart_started + max(0.0, source_remaining - 45.0))
+        binance.optional_deadline = chart_deadline
+        chart_budget_incomplete = False
         chart_settings = copy(settings)
         chart_settings.p1 = {**settings.p1, "scanner": {**settings.p1.get("scanner", {}), "fetch_15m_context": False}}
         technical_by_symbol: dict[str, dict[str, Any]] = {}
         candles_1h_by_symbol: dict[str, list[Candle]] = {}
+        # Active/terminal maintenance does not consume source-age-limited
+        # new-entry budget. Fetch the exact recorded contracts first under the
+        # scan's absolute operational cap; only then evaluate fresh candidates.
+        legacy_active_without_pair=active_coinalyze_symbols-set(active_pairs_by_symbol)
+        ordered_candidates = sorted(entry_candidate_symbols | legacy_active_without_pair,
+                                    key=lambda x:(x.upper() not in active_coinalyze_symbols,x))
         try:
-            for index, symbol in enumerate(sorted(candidate_symbols, key=lambda x:(x.upper() not in active_coinalyze_symbols,x)), start=1):
+            active_deadline=min(scan_started+225.0,chart_started+60.0)
+            binance.optional_deadline=active_deadline
+            for symbol,pairs in sorted(active_pairs_by_symbol.items()):
+                for pair in sorted(pairs):
+                    if monotonic() >= active_deadline:
+                        chart_selection.setdefault(symbol,{})["active_status"]="ACTIVE_CHART_BUDGET_EXHAUSTED"
+                        continue
+                    if pair in technical_by_symbol:
+                        technical,outcome_candles=technical_by_symbol[pair],candles_1h_by_symbol[pair]
+                    else:
+                        try:
+                            technical,outcome_candles=_fetch_active_pair_history(binance,pair)
+                        except BinanceScanAbortError:
+                            raise
+                        except Exception as exc:
+                            chart_selection.setdefault(symbol,{})["active_status"]="ACTIVE_PAIR_HISTORY_UNAVAILABLE"
+                            log.warning("Persisted active pair history unavailable for %s (%s)",pair,type(exc).__name__)
+                            continue
+                        technical_by_symbol[pair]=technical
+                        candles_1h_by_symbol[pair]=outcome_candles
+                    if len(pairs)==1 and symbol not in entry_candidate_symbols and (symbol==pair or symbol not in persisted_pair_keys):
+                        technical_by_symbol[symbol]=technical
+                        candles_1h_by_symbol[symbol]=outcome_candles
+            binance.optional_deadline=chart_deadline
+            for index, symbol in enumerate(ordered_candidates, start=1):
+                if monotonic() >= chart_deadline:
+                    chart_budget_incomplete = True
+                    for omitted in ordered_candidates[index-1:]:
+                        chart_selection.setdefault(omitted,{})["status"]="CHART_BUDGET_EXHAUSTED"
+                    break
                 log.info("Fetching candles for chart candidate %d/%d: %s", index, len(candidate_symbols), symbol)
                 if symbol.upper() in active_coinalyze_symbols:
                     technical = _technical_for_symbol(
@@ -3865,29 +4474,57 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
                     # existing integrations that wrap this function.
                     technical = _technical_for_symbol(binance, symbol, chart_settings)
                 outcome_candles = technical.pop("_candles_1h", [])
-                candles_1h_by_symbol[symbol.upper()] = outcome_candles
                 resolved_pair = str(technical.get("binance_symbol") or "").upper()
+                active_pair_key_conflict = symbol.upper() != resolved_pair and symbol.upper() in persisted_pair_keys
+                if not active_pair_key_conflict:
+                    candles_1h_by_symbol[symbol.upper()] = outcome_candles
                 if resolved_pair and symbol.upper() in active_coinalyze_symbols:
-                    candles_1h_by_symbol[resolved_pair] = outcome_candles
-                technical_by_symbol[symbol] = technical
+                    # Keep verified exact active series if a failed/empty
+                    # candidate re-fetch returns no candles.
+                    if outcome_candles or resolved_pair not in candles_1h_by_symbol:
+                        candles_1h_by_symbol[resolved_pair] = outcome_candles
+                    if outcome_candles or resolved_pair not in technical_by_symbol:
+                        technical_by_symbol[resolved_pair] = technical
+                # A logical symbol can coincide with a persisted pair; avoid
+                # overwriting that exact history with another instrument.
+                if not active_pair_key_conflict:
+                    technical_by_symbol[symbol] = technical
+                else:
+                    chart_selection.setdefault(symbol,{})["status"]="CHART_PAIR_CONFLICT"
+                if monotonic() >= chart_deadline:
+                    chart_budget_incomplete = True
+                    chart_selection.setdefault(symbol,{})["status"]="CHART_BUDGET_EXHAUSTED"
+                    for omitted in ordered_candidates[index:]:
+                        chart_selection.setdefault(omitted,{})["status"]="CHART_BUDGET_EXHAUSTED"
+                    break
         except BinanceScanAbortError:
             if active_states_before_scan and technical_by_symbol and not use_dry_run:
                 # Earlier active-chart results remain usable; no new entries are
                 # permitted from an incomplete chart pass.
-                _collect_notifications([], [], settings, store, False, False,
-                    technical_by_symbol=technical_by_symbol,
-                    candles_1h_by_symbol=candles_1h_by_symbol, binance_client=binance)
+                try:
+                    _collect_notifications([], [], settings, store, False, False,
+                        technical_by_symbol=technical_by_symbol,
+                        candles_1h_by_symbol=candles_1h_by_symbol, binance_client=binance,
+                        **({"telegram_client":telegram_shared} if telegram_shared is not None else {}))
+                except Exception as exc:
+                    log.error("PARTIAL_MAINTENANCE_INCOMPLETE_AFTER_BINANCE_ABORT: %s", type(exc).__name__)
             raise
+        # Preserve a separate bounded window for guarded Telegram quote
+        # preparation. Never use a fresh deadline as proof data is fresh.
+        binance.optional_deadline = min(scan_started + 225.0, chart_started + source_remaining)
+        if chart_budget_incomplete:
+            stats.warnings.append("P1 chart request budget exhausted; new P1 alerts suppressed, active checks and research continue independently")
+            log.warning("P1_CHART_BUDGET_EXHAUSTED: processed=%d/%d",len(technical_by_symbol),len(candidate_symbols))
         chart_ready = sum(
             isinstance(item.get("last_closed_1h"), dict)
             and isinstance((context := item.get("context_4h")), dict)
             and isinstance(context.get("ema20"), (int, float))
             and isinstance(context.get("ema50"), (int, float))
-            for item in technical_by_symbol.values()
+            for item in (technical_by_symbol.get(symbol,{}) for symbol in ordered_candidates)
         )
-        if chart_ready < len(candidate_symbols):
+        if chart_ready < len(ordered_candidates):
             stats.warnings.append(
-                f"Incomplete Binance chart coverage: {chart_ready}/{len(candidate_symbols)} candidates "
+                f"Incomplete Binance chart coverage: {chart_ready}/{len(ordered_candidates)} candidates "
                 "have both 1H and 4H context; candidates without a fresh closed 1H candle cannot trigger entry alerts"
             )
 
@@ -3954,20 +4591,48 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
             stats.warnings.append("Coinalyze values unchanged; fresh 1H Binance confirmations remain eligible, event deduplication is active")
         if not entry_allowed:
             log.warning("New position-entry notifications blocked: %s", guard_reason)
+        # Only a successfully journalled research decision may be delivered.
+        research_notifications = []
+        research_delivery_allowed = False
+        if research_run is not None:
+            try:
+                from .research_runtime import persist_decisions as persist_research_decisions
+                persist_research_decisions(research_run, results, dry_run=use_dry_run)
+                research_delivery_allowed = bool(entry_allowed and not use_dry_run and not source_degraded
+                    and research_run.candidates and getattr(settings, "research_telegram_enabled", True))
+            except Exception:
+                research_status = "DECISION_PERSIST_ERROR"
+                log.exception("Research decision persistence failed; research alerts blocked")
         notifications = _collect_notifications(
             results,
             enriched,
             settings,
             store,
-            entry_allowed,
+            entry_allowed and p1_enabled and not chart_budget_incomplete,
             use_dry_run,
             fetched_at=scrape.fetched_at,
             contract_type=scrape.contract_type,
             technical_by_symbol=technical_by_symbol,
             candles_1h_by_symbol=candles_1h_by_symbol,
             binance_client=binance,
+            **({"telegram_client":telegram_shared} if telegram_shared is not None else {}),
         )
         optional_binance_aborted = False
+        if research_delivery_allowed and telegram_shared is not None:
+            try:
+                from .research_runtime import deliver as deliver_research
+                research_notifications = deliver_research(research_run, settings, telegram_shared, binance,
+                    dry_run=use_dry_run, allowed=entry_allowed)
+                if research_notifications and all(row.get("status")=="DEFERRED" for row in research_notifications):
+                    research_status="TELEGRAM_COOLDOWN"
+            except BinanceScanAbortError as exc:
+                research_status = "QUOTE_ABORT"
+                optional_binance_aborted = True
+                _persist_binance_cooldown(store, exc, context="research quote")
+                log.warning("Research quote guard stopped; P1 alerts already processed")
+            except Exception:
+                research_status = "DELIVERY_ERROR"
+                log.exception("Research delivery failed; P1 alerts already processed")
         decision_completed_at = datetime.now(timezone.utc).isoformat()
         def observation_record(phase, dynamics_by_symbol, market_context_by_symbol):
             # Full universe market telemetry; detailed scenario checks remain
@@ -4068,11 +4733,14 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
         # Outcome measurement is also optional telemetry. Run it only after
         # cancellations/reversals/new alerts have been delivered; its 5m probes
         # must never hold up the live notification path.
+        diagnostics_deadline = min(scan_started + 240.0, monotonic() + 60.0)
+        binance.optional_deadline = diagnostics_deadline
         active_progress_failed = False
-        if not use_dry_run and (active_states_before_scan or terminal_pending):
+        optional_diagnostics_error=False
+        if not use_dry_run and not optional_binance_aborted and (active_states_before_scan or terminal_pending):
             try:
-                progress_states=(store.active_notification_states(recipient_keys=recipient_keys,contract_type=scrape.contract_type)
-                    +_optional_terminal_progress(store,recipient_keys=recipient_keys,contract_type=scrape.contract_type)) if hasattr(store,"pending_terminal_progress") else active_states_before_scan
+                progress_states=(store.active_notification_states(recipient_keys=recipient_keys)
+                    +_optional_terminal_progress(store,recipient_keys=recipient_keys)) if hasattr(store,"pending_terminal_progress") else active_states_before_scan
                 _record_signal_progress(
                     store, progress_states, candles_1h_by_symbol,
                     binance_client=binance,
@@ -4087,8 +4755,25 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
                 active_progress_failed = True
                 log.exception("Optional signal-progress measurement failed; notifications already processed")
 
-        diagnostics_deadline = min(scan_started + 240.0, monotonic() + 60.0)
-        binance.optional_deadline = diagnostics_deadline
+        # Native outcome evidence is collected only after all notifications;
+        # bounded rotating batches do not enter the signal calculation.
+        native_outcomes_status="DISABLED" if use_dry_run or not getattr(settings,"research_native_enabled",True) else (
+            "NOT_ELIGIBLE" if research_run is None or research_run.snapshot.get("contract_type")!="PERPETUAL"
+            else "DEFERRED")
+        if native_outcomes_status=="DEFERRED" and not optional_binance_aborted and monotonic()<diagnostics_deadline:
+            try:
+                from .research_native import archive_native
+                archived=archive_native(research_run,binance,deadline=min(diagnostics_deadline,monotonic()+12.0))
+                native_outcomes_status=archived.get("status","PARTIAL") if archived is not None else "NOT_ELIGIBLE"
+            except BinanceScanAbortError as exc:
+                native_outcomes_status="BINANCE_GUARD"
+                optional_binance_aborted = True
+                _persist_binance_cooldown(store, exc, context="research native outcomes")
+                log.warning("Research native outcome collection suspended by Binance guard")
+            except Exception:
+                native_outcomes_status="ERROR"
+                optional_diagnostics_error=True
+                log.exception("Research native outcome evidence incomplete; alerts already processed")
         # Historical universe archiving is deliberately outside the live
         # notification critical path: a slow/ratelimited archive must not delay
         # confirmed alerts, cancellations or reversals.
@@ -4103,6 +4788,7 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
                 _persist_binance_cooldown(store, exc, context="universe candle archive")
                 log.warning("Optional universe candle archive stopped after Binance guard: %s", exc)
             except Exception:
+                optional_diagnostics_error=True
                 log.exception("Optional universe candle archive failed; notifications already processed")
         try:
             log.info("Chart through notification duration: %.3fs", monotonic() - chart_started)
@@ -4139,6 +4825,7 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
                     min_rank_rows=int(settings.p1.get("thresholds", {}).get("strong_flow_min_rows", 20)), deadline=diagnostics_deadline,
                 )
             except Exception:
+                optional_diagnostics_error=True
                 log.exception("Optional dynamics diagnostics unavailable")
             for item in results:
                 if item.symbol.upper() in dynamics_by_symbol:
@@ -4176,7 +4863,7 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
                         contract_type=scrape.contract_type,
                         symbol=symbol,
                         scenario=_scenario_code(item.scenario),
-                        strategy_version=__version__,
+                        strategy_version=VERSION,
                         status=item.status,
                         last_closed_1h_open_time_ms=last_open,
                     ):
@@ -4310,7 +4997,7 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
                             "contract_type": scrape.contract_type,
                             "symbol": symbol,
                             "scenario": _scenario_code(item.scenario),
-                            "strategy_version": __version__,
+                            "strategy_version": VERSION,
                             "status": item.status,
                             "last_closed_1h_open_time_ms": last.get("open_time_ms"),
                             "market_observed_at": scrape.fetched_at.isoformat(),
@@ -4352,22 +5039,28 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
 
             log.info("Post-notification diagnostics duration: %.3fs", monotonic() - diagnostics_started)
         except Exception:
+            optional_diagnostics_error=True
             log.exception("Post-notification diagnostics failed; notifications already processed")
+        diagnostics_status=("DISABLED" if use_dry_run else "BINANCE_GUARD" if optional_binance_aborted else
+            "PARTIAL" if active_progress_failed or optional_diagnostics_error else
+            "DEFERRED" if monotonic()>=diagnostics_deadline else "COMPLETE")
+        telegram_summary=_scan_telegram_status(telegram_shared,notifications,research_notifications,dry_run=use_dry_run)
         visible_results = [r for r in results if r.near_candidate or r.status in {"PREPARATION", "WAIT_BOUNCE", "OBSERVATION_AFTER_BOUNCE"}]
         status = "COINALYZE_FLOW_DEGRADED" if source_degraded else "OK"
         if run_id is not None:
             store.finish_run(run_id, len(scrape.rows), len(visible_results), status)
-        retryable_delivery_failures = _has_retryable_notification_failures(notifications)
-        checked_active = sum(1 for active in active_states_before_scan
-                             if _usable_hour(technical_by_symbol.get(
-                                 str(active.get("event_group") or "").split("|", 1)[0].upper(), {}
-                             ).get("last_closed_1h")))
+        retryable_delivery_failures = (_has_retryable_notification_failures(notifications)
+                                       or telegram_summary["telegram_delivery_deferred"])
+        manual_review_count = _manual_review_notification_count(notifications)
+        checked_active = sum(_active_chart_usable(active,technical_by_symbol) for active in active_states_before_scan)
         active_maintenance = {
             "active_positions": len(active_states_before_scan),
             "cancellations_checked": checked_active,
             "progress_failed": active_progress_failed,
+            "manual_review_required": manual_review_count > 0,
+            "manual_review_count": manual_review_count,
             "status": ("PARTIAL" if checked_active < len(active_states_before_scan)
-                       or active_progress_failed or retryable_delivery_failures else "OK"),
+                       or active_progress_failed or retryable_delivery_failures or manual_review_count > 0 else "OK"),
         }
         if retryable_delivery_failures:
             log.warning(
@@ -4387,6 +5080,9 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
         log.info("Scan complete: rows=%d near-scenarios=%d contract=%s", len(scrape.rows), len(visible_results), scrape.contract_type)
         return {
             "status": status,
+            "diagnostics_status":diagnostics_status,
+            "native_outcomes_status":native_outcomes_status,
+            **telegram_summary,
             "source_health": source_health,
             "active_maintenance": active_maintenance,
             "rows": len(scrape.rows),
@@ -4398,13 +5094,21 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
             "stats": stats,
             "results": visible_results,
             "notifications": notifications,
+            "research_notifications": research_notifications,
+            "research_status": research_status,
+            "research_candidates": len(research_run.candidates) if research_run is not None else 0,
+            "p1_alert_guard": ("CHART_BUDGET_EXHAUSTED" if chart_budget_incomplete else
+                "P1_CONTROL_DISABLED" if not p1_enabled else guard_reason),
+            "chart_budget_incomplete": chart_budget_incomplete,
             "retryable_delivery_failures": retryable_delivery_failures,
+            "manual_review_required": manual_review_count > 0,
+            "manual_review_count": manual_review_count,
             "poll_state_updated": poll_state_updated,
             "alert_guard": guard_reason,
         }
     except BinanceScanAbortError as exc:
-        if run_id is not None:
-            store.finish_run(run_id, 0, 0, "BINANCE_ABORT", str(exc))
+        # Cooldown is critical safety state; diagnostic journal failure cannot
+        # bypass it or replace the original BinanceScanAbortError.
         if (
             not isinstance(exc, BinanceCooldownActiveError)
             and exc.retry_after_seconds is not None
@@ -4416,6 +5120,11 @@ def run_scan_once(settings: Settings, *, dry_run: bool | None = None) -> dict[st
                     log.error("Persisted Binance cooldown until %s", until.isoformat())
             except Exception:
                 log.exception("Could not persist Binance cooldown; manual review is required")
+        if run_id is not None:
+            try:
+                store.finish_run(run_id, 0, 0, "BINANCE_ABORT", str(exc))
+            except Exception as journal_exc:
+                log.error("RUN_JOURNAL_INCOMPLETE_AFTER_BINANCE_ABORT: %s", type(journal_exc).__name__)
         log.error("Binance scan aborted: %s", exc)
         raise
     except Exception as exc:

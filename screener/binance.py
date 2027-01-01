@@ -12,7 +12,7 @@ from typing import Any
 
 import requests
 
-from . import __version__
+from . import VERSION
 from .models import Candle
 
 log = logging.getLogger(__name__)
@@ -73,6 +73,33 @@ class BinanceCooldownActiveError(BinanceScanAbortError):
     """A previously persisted Binance Retry-After window is still active."""
 
 
+def _source_int(value: Any) -> int:
+    """Parse integer exchange fields without truncating fractional/bool values."""
+    if type(value) is int:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[+-]?\d+", value):
+        return int(value)
+    raise ValueError("Invalid exchange integer field")
+
+
+def _reject_duplicate_klines(rows: list[Any], label: str, error_type: type[RuntimeError]) -> None:
+    # Detect duplicates before OHLC sanitation, including the case where one
+    # of two rows with the same timestamp is malformed. Otherwise a malformed
+    # duplicate could be silently discarded and the surviving value mislabelled
+    # as a unique, complete source observation.
+    seen: set[int] = set()
+    for raw in rows:
+        if not isinstance(raw, (list, tuple)) or not raw:
+            continue
+        try:
+            stamp = _source_int(raw[0])
+        except (ValueError, OverflowError):
+            continue
+        if stamp in seen:
+            raise error_type(f"Duplicate Binance candle timestamp for {label}")
+        seen.add(stamp)
+
+
 class BinanceClient:
     """Public Binance USDⓈ-M Futures market-data client; never places orders."""
 
@@ -97,7 +124,7 @@ class BinanceClient:
         self.session.trust_env = False
         if vpn_enabled:
             self.session.proxies.update({"http": http_proxy, "https": http_proxy})
-        self.session.headers.update({"Accept": "application/json", "User-Agent": f"Market-Screener/{__version__}"})
+        self.session.headers.update({"Accept": "application/json", "User-Agent": f"Market-Screener/{VERSION}"})
         self._last_request = 0.0
         self._lock = threading.Lock()
         self.last_candle_fetch_meta: dict[tuple[str, str], dict[str, Any]] = {}
@@ -105,6 +132,7 @@ class BinanceClient:
         self._ip_banned = False
         self._ip_ban_retry_after: float | None = None
         self._waf_blocked = False
+        self._geo_restricted = False
         self._rate_limited = False
         self._rate_limit_retry_after: float | None = None
 
@@ -151,6 +179,8 @@ class BinanceClient:
             raise BinanceWAFBlockError(
                 "Binance client is blocked after HTTP 403; refusing all further requests in this scan"
             )
+        if self._geo_restricted:
+            raise BinanceGeoRestrictionError("Binance client is blocked after HTTP 451; refusing further requests in this scan")
         if self._rate_limited:
             detail = (
                 f"; Retry-After={self._rate_limit_retry_after:g}s"
@@ -189,6 +219,7 @@ class BinanceClient:
                         retry_after_seconds=self._ip_ban_retry_after,
                     )
                 if response.status_code == 451:
+                    self._geo_restricted = True
                     raise BinanceGeoRestrictionError(
                         "Binance returned HTTP 451 (Unavailable For Legal Reasons); "
                         "stopping the entire scan because market data is unavailable from this network/region."
@@ -297,27 +328,32 @@ class BinanceClient:
         result: list[dict[str, Any]] = []
         for item in rows:
             if not isinstance(item, dict):
-                continue
+                raise BinanceDataError(f"Malformed Binance openInterestHist row for {symbol}")
             try:
-                timestamp = int(item["timestamp"])
+                timestamp = _source_int(item["timestamp"])
                 oi_base_raw = str(item["sumOpenInterest"])
                 oi_usd_raw = str(item["sumOpenInterestValue"])
                 oi_base = float(oi_base_raw)
                 oi_usd = float(oi_usd_raw)
-            except (KeyError, TypeError, ValueError, OverflowError):
-                continue
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                raise BinanceDataError(f"Malformed Binance openInterestHist row for {symbol}") from exc
             if (
                 timestamp < 0 or not math.isfinite(oi_base) or not math.isfinite(oi_usd)
                 or oi_base < 0 or oi_usd < 0
+                or str(item.get("symbol") or "").upper() != params["symbol"]
+                or (start_time_ms is not None and timestamp < start_time_ms)
+                or (end_time_ms is not None and timestamp > end_time_ms)
             ):
-                continue
+                raise BinanceDataError(f"Invalid Binance openInterestHist row for {symbol}")
             result.append({
-                "symbol": str(item.get("symbol") or symbol).upper(),
+                "symbol": params["symbol"],
                 "timestamp": timestamp,
                 "sumOpenInterest": oi_base_raw,
                 "sumOpenInterestValue": oi_usd_raw,
             })
         unique = {item["timestamp"]: item for item in result}
+        if len(unique) != len(result):
+            raise BinanceDataError(f"Duplicate Binance openInterestHist timestamp for {symbol}")
         return [unique[key] for key in sorted(unique)]
 
     def fetch_funding_rate_history(
@@ -340,15 +376,18 @@ class BinanceClient:
         result: list[dict[str, Any]] = []
         for item in rows:
             if not isinstance(item, dict):
-                continue
+                raise BinanceDataError(f"Malformed Binance fundingRate row for {symbol}")
             try:
-                funding_time = int(item["fundingTime"])
+                funding_time = _source_int(item["fundingTime"])
                 rate_raw = str(item["fundingRate"])
                 rate = float(rate_raw)
-            except (KeyError, TypeError, ValueError, OverflowError):
-                continue
-            if funding_time < 0 or not math.isfinite(rate):
-                continue
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                raise BinanceDataError(f"Malformed Binance fundingRate row for {symbol}") from exc
+            if (funding_time < 0 or not math.isfinite(rate)
+                    or str(item.get("symbol") or "").upper() != params["symbol"]
+                    or (start_time_ms is not None and funding_time < start_time_ms)
+                    or (end_time_ms is not None and funding_time > end_time_ms)):
+                raise BinanceDataError(f"Invalid Binance fundingRate row for {symbol}")
             mark_price_raw = item.get("markPrice")
             if mark_price_raw not in (None, ""):
                 try:
@@ -367,13 +406,15 @@ class BinanceClient:
                 if rate_type not in {"Regular", "Special"}:
                     log.warning("Unknown Binance funding rateType=%r for %s; preserving raw value", rate_type, symbol)
             result.append({
-                "symbol": str(item.get("symbol") or symbol).upper(),
+                "symbol": params["symbol"],
                 "fundingTime": funding_time,
                 "fundingRate": rate_raw,
                 "markPrice": mark_price_raw,
                 "rateType": rate_type,
             })
         unique = {item["fundingTime"]: item for item in result}
+        if len(unique) != len(result):
+            raise BinanceDataError(f"Duplicate Binance fundingRate timestamp for {symbol}")
         return [unique[key] for key in sorted(unique)]
 
     def fetch_candles(
@@ -418,6 +459,7 @@ class BinanceClient:
         rows = self._get_json("/fapi/v1/klines", params)
         if not isinstance(rows, list):
             raise BinanceDataError(f"Unexpected Binance klines response for {resolved}/{interval}")
+        _reject_duplicate_klines(rows, f"{resolved}/{interval}", BinanceDataError)
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
         candles: list[Candle] = []
         for raw in rows:
@@ -425,19 +467,19 @@ class BinanceClient:
                 continue
             try:
                 candle = Candle(
-                    open_time_ms=int(raw[0]),
-                    close_time_ms=int(raw[6]),
+                    open_time_ms=_source_int(raw[0]),
+                    close_time_ms=_source_int(raw[6]),
                     open=float(raw[1]),
                     high=float(raw[2]),
                     low=float(raw[3]),
                     close=float(raw[4]),
                     volume=float(raw[5]),
                     quote_volume=float(raw[7]),
-                    trades=int(raw[8]),
+                    trades=_source_int(raw[8]),
                     taker_buy_base_volume=float(raw[9]) if len(raw) > 9 else None,
                     taker_buy_quote_volume=float(raw[10]) if len(raw) > 10 else None,
                 )
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
             numeric = (
                 candle.open, candle.high, candle.low, candle.close,
@@ -453,7 +495,10 @@ class BinanceClient:
                 and (candle.taker_buy_quote_volume is None or 0 <= candle.taker_buy_quote_volume <= candle.quote_volume)
                 and candle.high >= max(candle.open, candle.close, candle.low)
                 and candle.low <= min(candle.open, candle.close, candle.high)
+                and candle.open_time_ms >= 0 and candle.open_time_ms % duration_ms == 0
                 and candle.close_time_ms == candle.open_time_ms + duration_ms - 1
+                and (start_time_ms is None or candle.open_time_ms >= start_time_ms)
+                and (end_time_ms is None or candle.open_time_ms <= end_time_ms)
             )
             # The last API row may still be forming. Invalid rows are discarded,
             # malformed rows are omitted; continuity is evaluated on the latest tail below.
@@ -635,7 +680,7 @@ class SpotMarketClient:
         self.timeout_sec = max(1.0, float(timeout_sec))
         self.session = requests.Session()
         self.session.trust_env = False
-        self.session.headers.update({"Accept": "application/json", "User-Agent": f"Market-Screener/{__version__}"})
+        self.session.headers.update({"Accept": "application/json", "User-Agent": f"Market-Screener/{VERSION}"})
         self._last_request = 0.0
         self.rate_limited = False
         self.retry_after_seconds = 0.0
@@ -665,6 +710,10 @@ class SpotMarketClient:
                     self.rate_limited = True
                     self.retry_after_seconds = BinanceClient._retry_after_seconds(response.headers, 60.0)
                     raise SpotDataError(f"Binance Spot rate limit HTTP {response.status_code} for {path}")
+                if response.status_code in {403, 451}:
+                    self.rate_limited = True
+                    self.retry_after_seconds = BinanceClient._retry_after_seconds(response.headers, 0.0)
+                    raise SpotDataError(f"Binance Spot access blocked HTTP {response.status_code} for {path}; no further requests in scan")
                 if response.status_code == 400:
                     try:
                         payload = response.json()
@@ -798,6 +847,7 @@ class SpotMarketClient:
         rows = self._get_json("/api/v3/klines", params)
         if not isinstance(rows, list):
             raise SpotDataError(f"Unexpected Binance Spot klines response for {symbol}/{interval}")
+        _reject_duplicate_klines(rows, f"Spot {symbol}/{interval}", SpotDataError)
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
         candles: list[Candle] = []
         duration_ms = durations[interval]
@@ -806,9 +856,9 @@ class SpotMarketClient:
                 continue
             try:
                 candle = Candle(
-                    open_time_ms=int(raw[0]), close_time_ms=int(raw[6]),
+                    open_time_ms=_source_int(raw[0]), close_time_ms=_source_int(raw[6]),
                     open=float(raw[1]), high=float(raw[2]), low=float(raw[3]), close=float(raw[4]),
-                    volume=float(raw[5]), quote_volume=float(raw[7]), trades=int(raw[8]),
+                    volume=float(raw[5]), quote_volume=float(raw[7]), trades=_source_int(raw[8]),
                     taker_buy_base_volume=float(raw[9]) if len(raw) > 9 else None,
                     taker_buy_quote_volume=float(raw[10]) if len(raw) > 10 else None,
                 )
@@ -818,12 +868,15 @@ class SpotMarketClient:
             values.extend(value for value in (candle.taker_buy_base_volume, candle.taker_buy_quote_volume) if value is not None)
             sane = (
                 all(math.isfinite(value) for value in values)
-                and candle.open > 0 and candle.high >= max(candle.open, candle.close, candle.low)
+                and candle.open > 0 and candle.low > 0 and candle.high >= max(candle.open, candle.close, candle.low)
                 and candle.low <= min(candle.open, candle.close, candle.high)
                 and candle.close > 0 and candle.volume >= 0 and candle.quote_volume >= 0 and candle.trades >= 0
                 and (candle.taker_buy_base_volume is None or 0 <= candle.taker_buy_base_volume <= candle.volume)
                 and (candle.taker_buy_quote_volume is None or 0 <= candle.taker_buy_quote_volume <= candle.quote_volume)
+                and candle.open_time_ms >= 0 and candle.open_time_ms % duration_ms == 0
                 and candle.close_time_ms == candle.open_time_ms + duration_ms - 1
+                and (start_time_ms is None or candle.open_time_ms >= start_time_ms)
+                and (end_time_ms is None or candle.open_time_ms <= end_time_ms)
             )
             if sane and candle.close_time_ms < now_ms:
                 candles.append(candle)

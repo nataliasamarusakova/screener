@@ -52,6 +52,12 @@ def build_dynamics(directory, as_of, contract_type, rows, symbols, *, min_rank_r
             if not isinstance(rec, dict) or not isinstance(rec.get("symbols"), list): continue
             t=timestamp(rec.get('fetched_at'))
             if t is None or t>=as_of or t<as_of-timedelta(hours=25) or str(rec.get('contract_type','')).upper()!=str(contract_type).upper(): continue
+            available = timestamp(rec.get("available_at"))
+            # A fetched market clock is not proof its persisted observation
+            # was available at the historical decision. Legacy observations
+            # lacking this field remain descriptive, explicitly flagged.
+            if "available_at" in rec and (available is None or available < t or available > as_of):
+                continue
             age=(as_of-t).total_seconds()/60
             if not any(h <= age <= h+15 for h in horizons): continue
             valid = []
@@ -63,8 +69,10 @@ def build_dynamics(directory, as_of, contract_type, rows, symbols, *, min_rank_r
                     continue
                 derived = item.get("derived")
                 flags = derived.get("quality_flags") if isinstance(derived, dict) else None
-                valid.append(dict(market, symbol=item["symbol"],
-                                  quality_flags=flags if isinstance(flags, list) else ["UNKNOWN_QUALITY"]))
+                flags = list(flags) if isinstance(flags, list) else ["UNKNOWN_QUALITY"]
+                if available is None:
+                    flags.append("UNKNOWN_AVAILABILITY")
+                valid.append(dict(market, symbol=item["symbol"], quality_flags=flags))
             history[t] = snapshot(valid, min_rank_rows)
             if rec.get("universe_coverage") != "FULL" or len(history[t]) != len(rec["symbols"]):
                 for r in history[t].values():

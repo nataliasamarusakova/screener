@@ -262,23 +262,28 @@ def _is_safe_coinalyze_symbol(symbol: str) -> bool:
     )
 
 
-def _disambiguate_oi(cells: list[Any], indices: list[int]) -> tuple[float | None, float | None]:
-    pct = usd = None
+def _disambiguate_oi(
+    cells: list[Any], indices: list[int], *, ambiguous_units: set[str] | None = None,
+) -> tuple[float | None, float | None]:
+    # The duplicate visible headers do not establish which cell has which unit.
+    # Require exactly one independently identifiable cell per unit; never
+    # resolve two percent (or two USD) columns by position or last value.
+    values: dict[str, list[float | None]] = {"pct": [], "usd": []}
     for idx in indices:
         raw = _cell_text(cells, idx) or ""
         parsed = parse_number(raw)
-        if parsed is None:
-            continue
         unit = _oi_value_unit(raw)
-        if unit == "pct":
-            pct = parsed
-        elif unit == "usd":
-            usd = parsed
-        else:
-            # A bare scalar is ambiguous (e.g. 1.58 could be % or USD-scale).
-            # Do not silently assign it to either field.
+        if unit is not None:
+            values[unit].append(parsed)
+        elif parsed is not None:
             log.warning("Ambiguous Coinalyze OI change value %r: missing %%, currency, or compact USD suffix", raw)
-    return pct, usd
+    for unit, found in values.items():
+        if len(found) > 1:
+            if ambiguous_units is not None:
+                ambiguous_units.add(unit)
+            log.warning("Duplicate same-unit Coinalyze OI change cells (%s); keeping value unknown", unit)
+    return (values["pct"][0] if len(values["pct"]) == 1 else None,
+            values["usd"][0] if len(values["usd"]) == 1 else None)
 
 
 def parse_table(html: str) -> tuple[list[MarketRow], list[str], list[str], list[str]]:
@@ -296,6 +301,9 @@ def parse_table(html: str) -> tuple[list[MarketRow], list[str], list[str], list[
         (oi4h_ambiguous, "oi_chg4h_pct", "oi_chg4h_usd"),
     ):
         if len(indices) >= 2:
+            # This is header/schema presence, not numeric cell availability.
+            # A whole page of missing USD values must not look like a changed
+            # schema; per-row disambiguation below keeps those values unknown.
             available.update({pct_field, usd_field})
         elif len(indices) == 1:
             units = {
@@ -337,21 +345,35 @@ def parse_table(html: str) -> tuple[list[MarketRow], list[str], list[str], list[
             coin_cell = cells[coin_cell_index]
             spans = coin_cell.find_all("span")
             name = spans[0].get_text(strip=True) if spans else (coin_cell.get_text(" ", strip=True) or symbol)
-        oi24_pct, oi24_usd = _disambiguate_oi(cells, oi24_ambiguous) if oi24_ambiguous else (None, None)
-        oi4h_pct, oi4h_usd = _disambiguate_oi(cells, oi4h_ambiguous) if oi4h_ambiguous else (None, None)
-        if oi24_pct is None:
-            oi24_pct = _value(cells, index, "oi_chg24_pct")
-        if oi24_usd is None:
-            oi24_usd = _value(cells, index, "oi_chg24_usd")
-        if oi4h_pct is None:
-            oi4h_pct = _value(cells, index, "oi_chg4h_pct")
-        if oi4h_usd is None:
-            oi4h_usd = _value(cells, index, "oi_chg4h_usd")
+        oi24_conflicts: set[str] = set()
+        oi4h_conflicts: set[str] = set()
+        oi24_pct, oi24_usd = _disambiguate_oi(cells, oi24_ambiguous, ambiguous_units=oi24_conflicts)
+        oi4h_pct, oi4h_usd = _disambiguate_oi(cells, oi4h_ambiguous, ambiguous_units=oi4h_conflicts)
+
+        def resolve_unit(value, field, unit, conflicts):
+            explicit = _value(cells, index, field)
+            if unit in conflicts:
+                return None
+            if value is not None and explicit is not None:
+                if value != explicit:
+                    conflicts.add(unit)
+                    log.warning("Conflicting generic and explicit Coinalyze %s cells; keeping value unknown", field)
+                    return None
+                return value
+            return value if value is not None else explicit
+
+        oi24_pct = resolve_unit(oi24_pct, "oi_chg24_pct", "pct", oi24_conflicts)
+        oi24_usd = resolve_unit(oi24_usd, "oi_chg24_usd", "usd", oi24_conflicts)
+        oi4h_pct = resolve_unit(oi4h_pct, "oi_chg4h_pct", "pct", oi4h_conflicts)
+        oi4h_usd = resolve_unit(oi4h_usd, "oi_chg4h_usd", "usd", oi4h_conflicts)
 
         price_raw = _cell_text(cells, index.get("price"))
         parsed_price = _value(cells, index, "price")
         price_unavailable = parsed_price is not None and parsed_price <= 0
-        invalid_market_fields: list[str] = []
+        invalid_market_fields: list[str] = [
+            f"oi_chg{horizon}_{unit}" for horizon, conflicts in (("24", oi24_conflicts), ("4h", oi4h_conflicts))
+            for unit in sorted(conflicts)
+        ]
         row = MarketRow(
             symbol=symbol,
             source_symbol=symbol,
@@ -458,20 +480,30 @@ def parse_table(html: str) -> tuple[list[MarketRow], list[str], list[str], list[
 def detect_contract_type(html: str, url: str) -> str:
     """Identify the selected contract tab, preferring an explicit URL query value."""
     soup = BeautifulSoup(html, "lxml")
-    active_text = " ".join(
-        elem.get_text(" ", strip=True).lower()
-        for elem in soup.select(".active, .selected, [aria-selected='true'], [aria-pressed='true']")
-    )
     heading_text = " ".join(
         elem.get_text(" ", strip=True).lower() for elem in soup.select("h1, h2, h3")
     )
-    focused_text = f"{active_text} {heading_text}"
     body_text = soup.get_text(" ", strip=True).lower()
 
-    if "all contracts" in focused_text and "perpetual contracts" not in focused_text:
-        return "ALL_CONTRACTS"
-    if "perpetual contracts" in focused_text and "all contracts" not in focused_text:
-        return "PERPETUAL"
+    def contract_from_text(text):
+        all_contracts = "all contracts" in text
+        perpetual = "perpetual contracts" in text
+        if all_contracts == perpetual:
+            return None
+        return "ALL_CONTRACTS" if all_contracts else "PERPETUAL"
+
+    # Explicit selected controls and an exclusive page heading are independent
+    # evidence. Contradictory DOM cannot be repaired by the requested URL.
+    selected_controls = {
+        label for elem in soup.select(".active, .selected, [aria-selected='true'], [aria-pressed='true']")
+        if (label := contract_from_text(elem.get_text(" ", strip=True).lower())) is not None
+    }
+    active_contract = next(iter(selected_controls)) if len(selected_controls) == 1 else None
+    heading_contract = contract_from_text(heading_text)
+    if len(selected_controls) > 1 or (active_contract and heading_contract and active_contract != heading_contract):
+        raise IncompleteUniverseError("Coinalyze contract selection conflicts with the rendered heading; refusing mixed contract view")
+    if active_contract or heading_contract:
+        return active_contract or heading_contract
 
     selected_type = parse_qs(urlparse(url).query).get("contract_type", [""])[0].strip().lower()
     if selected_type in {"perpetual", "perpetuals", "perp"}:
@@ -668,6 +700,7 @@ def _page_content(page: Any, url: str, timeout_ms: int) -> str:
     page.wait_for_timeout(1500)
     previous = page.locator("tbody tr").count()
     pagination_detected = False
+    settled = False
     for attempt in range(15):
         page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
         page.wait_for_timeout(700)
@@ -682,11 +715,16 @@ def _page_content(page: Any, url: str, timeout_ms: int) -> str:
         if current != previous:
             log.info("Coinalyze scroll %d: rows %d -> %d", attempt + 1, previous, current)
         if current == previous and attempt >= 3:
+            settled = True
             break
         previous = current
+    if not pagination_detected and not settled:
+        raise IncompleteUniverseError("Coinalyze row count did not stabilize before the scroll cap; refusing partial universe")
     page.evaluate("window.scrollTo(0, 0)")
     page.wait_for_timeout(500)
     final_count = page.locator("tbody tr").count()
+    if not pagination_detected and final_count != current:
+        raise IncompleteUniverseError("Coinalyze row count changed after settling; refusing partial universe")
     log.info(
         "Coinalyze page rows=%d (pagination=%s)",
         final_count, pagination_detected,
@@ -899,10 +937,12 @@ def _complete_pagination_url(href: str, base_url: str) -> str | None:
     target_host = (target.hostname or "").lower().removeprefix("www.")
     base_port = base_parsed.port or (443 if base_parsed.scheme == "https" else 80)
     target_port = target.port or (443 if target.scheme == "https" else 80)
-    if target.scheme not in {"http", "https"} or target_host != base_host or target_port != base_port:
+    if target.scheme != base_parsed.scheme or target.scheme != "https" or target_host != base_host or target_port != base_port:
         return None
     target_query = parse_qs(target.query, keep_blank_values=True)
     for key, value in parse_qs(base_parsed.query, keep_blank_values=True).items():
+        if key in {"columns", "filter", "contract_type"} and key in target_query and target_query[key] != value:
+            raise IncompleteUniverseError(f"Coinalyze pagination changed selected {key}")
         target_query.setdefault(key, value)
     return urlunparse(target._replace(query=urlencode(target_query, doseq=True), fragment=""))
 
@@ -945,6 +985,29 @@ def _pagination_current_page_number(html: str, current_url: str) -> int:
         ) from exc
 
 
+def _verify_loaded_page(html: str, actual_url: str, base_url: str, expected_page: int, *, js: bool = False) -> None:
+    """Verify provider identity and page ordinal, not merely a changed roster.
+
+    URL navigation must really arrive at the requested page. JS pagination
+    may keep the same URL, so the active numeric page control is then needed
+    to prove which page the returned roster belongs to.
+    """
+    actual = urlparse(actual_url)
+    base = urlparse(base_url)
+    if (actual.scheme != "https" or (actual.hostname or "").lower().removeprefix("www.") !=
+            (base.hostname or "").lower().removeprefix("www.") or (actual.port or 443) != (base.port or 443)):
+        raise IncompleteUniverseError("Coinalyze loaded an unexpected page origin")
+    aq = parse_qs(actual.query, keep_blank_values=True)
+    bq = parse_qs(base.query, keep_blank_values=True)
+    for key in ("columns", "filter", "contract_type"):
+        if key in bq and aq.get(key) != bq[key]:
+            raise IncompleteUniverseError(f"Coinalyze loaded a changed or missing {key} selection")
+    if not js and aq.get("page", ["1"]) != [str(expected_page)]:
+        raise IncompleteUniverseError("Coinalyze navigation did not load the expected page ordinal")
+    if _pagination_current_page_number(html, actual_url) != expected_page:
+        raise IncompleteUniverseError("Coinalyze active page did not confirm the expected page ordinal")
+
+
 def _pagination_next_url(html: str, current_url: str) -> str | None:
     """Find exactly the next page, never jumping over Bootstrap ellipsis pages."""
     soup = BeautifulSoup(html, "lxml")
@@ -971,6 +1034,12 @@ def _pagination_next_url(html: str, current_url: str) -> str | None:
                 raise IncompleteUniverseError(
                     "Coinalyze Next link points outside the selected table host"
                 )
+            # A usable Next link can itself skip a page. A changed first row
+            # is insufficient: this would silently remove assets from ranks.
+            page_values = parse_qs(urlparse(target).query, keep_blank_values=True).get("page", [])
+            current_page = _pagination_current_page_number(html, current_url)
+            if page_values != [str(current_page + 1)]:
+                raise IncompleteUniverseError("Coinalyze Next link skips or does not identify the immediate next page")
             return target
 
     current_page = _pagination_current_page_number(html, current_url)
@@ -1266,6 +1335,8 @@ def fetch_table(
         raise CoinalyzeError("COINALYZE_URL must be the saved HTTPS Coinalyze table URL.")
     if query.get("contract_type", [""])[0].lower() not in {"perpetual", "perpetuals", "perp"}:
         raise CoinalyzeError("COINALYZE_URL must explicitly select contract_type=perpetual.")
+    if query.get("page", ["1"]) != ["1"]:
+        raise IncompleteUniverseError("Saved Coinalyze URL must start at page 1; refusing partial universe")
     session_cookies = build_session_cookies(p_sid, chat_sid)
     try:
         from playwright.sync_api import sync_playwright
@@ -1336,6 +1407,7 @@ def fetch_table(
             context = session_ref["context"]
             # Browser actual address and rendered tab, not merely requested URL.
             actual_first_url = str(getattr(page, "url", "") or "")
+            _verify_loaded_page(first_html, actual_first_url, url, 1)
             contract_type = detect_contract_type(first_html, actual_first_url)
             html_pages: list[str] = [first_html]
             actual_page_urls = [actual_first_url]
@@ -1379,10 +1451,12 @@ def fetch_table(
                         raise IncompleteUniverseError(
                             f"Не удалось загрузить страницу {page_number}: {exc}"
                         ) from exc
+                    actual_url = str(getattr(page, "url", "") or "")
+                    _verify_loaded_page(current_html, actual_url, url, page_number)
                     current_url = next_url
                     visited_pages.add(canonical_next)
                     html_pages.append(current_html)
-                    actual_page_urls.append(str(getattr(page, "url", "") or ""))
+                    actual_page_urls.append(actual_url)
                     log.info("Coinalyze page %d URL loaded", page_number)
 
             while len(html_pages) < max_pages:
@@ -1407,10 +1481,12 @@ def fetch_table(
                         raise IncompleteUniverseError(
                             f"Не удалось загрузить страницу {len(html_pages) + 1}: {exc}"
                         ) from exc
+                    actual_url = str(getattr(page, "url", "") or "")
+                    _verify_loaded_page(current_html, actual_url, url, len(html_pages)+1)
                     current_url = next_url
                     visited_pages.add(canonical_next)
                     html_pages.append(current_html)
-                    actual_page_urls.append(str(getattr(page, "url", "") or ""))
+                    actual_page_urls.append(actual_url)
                     continue
 
                 # Fallback for JavaScript pagination without a usable href.
@@ -1424,9 +1500,10 @@ def fetch_table(
                     attempts=page_attempts, retry_backoff_sec=retry_backoff_sec,
                 )
                 current_html = page.content()
-                current_url = str(getattr(page, "url", current_url) or current_url)
+                current_url = str(getattr(page, "url", "") or "")
+                _verify_loaded_page(current_html, current_url, url, len(html_pages)+1, js=True)
                 html_pages.append(current_html)
-                actual_page_urls.append(str(getattr(page, "url", "") or ""))
+                actual_page_urls.append(current_url)
 
             if len(html_pages) == max_pages:
                 next_url = _pagination_next_url(current_html, current_url)
