@@ -96,7 +96,8 @@ def test_telegram_header_uses_direction_emoji_and_full_contract_ticker_for_short
         },
     )
     message = format_alert(result, enriched[0], result.technical)
-    first, second = message.splitlines()[:2]
+    control, first, second = message.splitlines()[:3]
+    assert control == "<b>КОНТРОЛЬНЫЙ СЦЕНАРИЙ P1 • историческая прибыльность не доказана</b>"
     assert first == "🔴 <b>SHORT</b> · Initia Token (<code>INITUSDT</code>)"
     assert second == "<b>SHORT D · CONFIRMED · P1 1/1</b>"
     assert "Initia Token" in first and "<code>INITUSDT</code>" in first
@@ -117,7 +118,8 @@ def test_telegram_header_uses_direction_emoji_and_full_contract_ticker_for_long(
         },
     )
     message = format_alert(result, enriched[0], result.technical)
-    first, second = message.splitlines()[:2]
+    control, first, second = message.splitlines()[:3]
+    assert control == "<b>КОНТРОЛЬНЫЙ СЦЕНАРИЙ P1 • историческая прибыльность не доказана</b>"
     assert first == "🟢 <b>LONG</b> · Particle Network (<code>PARTIUSDT</code>)"
     assert second == "<b>LONG A · CONFIRMED · P1 1/1</b>"
 
@@ -847,7 +849,7 @@ def test_telegram_client_marks_non_rate_limit_4xx_as_permanent_failure(monkeypat
     assert result[0]["permanent_failure"] is True
 
 
-def test_telegram_client_keeps_http_timeout_retryable(monkeypatch):
+def test_telegram_client_treats_http_timeout_as_delivery_unknown(monkeypatch):
     import screener.telegram as telegram_module
     from screener.telegram import TelegramClient
 
@@ -865,7 +867,7 @@ def test_telegram_client_keeps_http_timeout_retryable(monkeypatch):
     result = TelegramClient("token", ["chat-1"]).send("test message")
 
     assert result[0]["sent"] is False
-    assert result[0]["delivery_unknown"] is False
+    assert result[0]["delivery_unknown"] is True
     assert result[0].get("permanent_failure") is not True
 
 
@@ -3921,3 +3923,104 @@ def test_cached_15m_context_requires_current_closed_candle(tmp_path):
     store.record_candidate_observation(dict(fetched_at=now,contract_type='PERPETUAL',row_count=1,symbols=[dict(symbol='X',context_15m={'last_closed_close_time_ms':close},context_15m_collected_at=now.isoformat())]))
     assert 'X' in _cached_15m_context(store,now,'PERPETUAL')
     assert not _cached_15m_context(store,now+timedelta(minutes=15),'PERPETUAL')
+
+
+def test_telegram_long_or_absurd_retry_after_never_sleeps_or_prepares_next_recipient(monkeypatch):
+    import screener.telegram as telegram_module
+
+    class RateLimited:
+        status_code = 429
+        def json(self):
+            return {"parameters":{"retry_after":1e308}}
+
+    posted = []
+    prepared = []
+    persisted = []
+    monkeypatch.setattr(telegram_module.requests,"post",lambda *a,**kw: posted.append(kw["json"]["chat_id"]) or RateLimited())
+    def forbidden_sleep(_):
+        raise AssertionError("Long Retry-After must not sleep")
+    monkeypatch.setattr(telegram_module.time,"sleep",forbidden_sleep)
+    client = telegram_module.TelegramClient("synthetic-token",["a","b"],min_interval_per_chat_sec=0,min_interval_global_sec=0)
+    client.configure_retry_after(0., persisted.append)
+    def prepare(chat, attempt):
+        prepared.append((chat,attempt))
+        return telegram_module.PreparedTelegramMessage("dummy")
+    result = client.send_prepared(prepare)
+    assert posted == ["a"] and prepared == [("a",1)]
+    assert persisted == [1e308]
+    assert all(not row["delivery_unknown"] and not row["sent"] for row in result)
+    assert all(row["reason"] == "TELEGRAM_COOLDOWN" for row in result)
+    assert result[0]["retry_after_seconds"] == 1e308
+    assert result[0]["post_attempts"][0]["outcome"] == "RATE_LIMIT_NOT_DELIVERED"
+    assert result[1]["post_attempts"] == []
+
+
+def test_persisted_long_cooldown_blocks_before_preflight(monkeypatch):
+    import screener.telegram as telegram_module
+    def forbidden(*a, **kw):
+        raise AssertionError("Known cooldown must block before preflight/POST")
+    monkeypatch.setattr(telegram_module.requests,"post",forbidden)
+    monkeypatch.setattr(telegram_module.time,"sleep",forbidden)
+    client = telegram_module.TelegramClient("synthetic-token",["a"],min_interval_per_chat_sec=0,min_interval_global_sec=0)
+    client.configure_retry_after(1800.)
+    result = client.send_prepared(forbidden)
+    assert result[0]["reason"] == "TELEGRAM_COOLDOWN"
+    assert not result[0]["delivery_unknown"] and result[0]["post_attempts"] == []
+
+
+def test_cooldown_persistence_failure_blocks_remaining_recipients(monkeypatch):
+    import screener.telegram as telegram_module
+    class RateLimited:
+        status_code = 429
+        def json(self):
+            return {"parameters":{"retry_after":1.0}}
+    posted = []
+    monkeypatch.setattr(telegram_module.requests,"post",lambda *a,**kw: posted.append(kw["json"]["chat_id"]) or RateLimited())
+    def persist(_):
+        raise OSError("synthetic disk failure")
+    client = telegram_module.TelegramClient("synthetic-token",["a","b"],min_interval_per_chat_sec=0,min_interval_global_sec=0)
+    client.configure_retry_after(0.,persist)
+    result = client.send_prepared(lambda chat,attempt:telegram_module.PreparedTelegramMessage("dummy"))
+    assert posted == ["a"]
+    assert all(row["reason"]=="TELEGRAM_COOLDOWN_PERSIST_FAILED" for row in result)
+    assert result[1]["post_attempts"]==[]
+
+
+def test_short_persisted_cooldown_defers_entire_scan_without_sleep(monkeypatch):
+    import screener.telegram as telegram_module
+    def forbidden(*a, **kw):
+        raise AssertionError("Persisted cooldown must defer scan without preflight/POST")
+    monkeypatch.setattr(telegram_module.requests,"post",forbidden)
+    monkeypatch.setattr(telegram_module.time,"sleep",forbidden)
+    client = telegram_module.TelegramClient("synthetic-token",["a"],min_interval_per_chat_sec=0,min_interval_global_sec=0)
+    client.configure_retry_after(1.0, defer_for_scan=True)
+    result = client.send_prepared(forbidden)
+    assert result[0]["reason"] == "TELEGRAM_COOLDOWN"
+    assert result[0]["post_attempts"] == []
+
+
+def test_telegram_retry_after_persists_and_new_scan_skips_preflight(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import screener.service as service
+    import screener.telegram as telegram_module
+    from screener.storage import Store
+    from screener.telegram import PreparedTelegramMessage
+
+    class RateLimited:
+        status_code=429
+        def json(self):
+            return {"parameters":{"retry_after":600}}
+    posts=[]
+    monkeypatch.setattr(telegram_module.requests,"post",lambda *a,**kw:posts.append(kw["json"]["chat_id"]) or RateLimited())
+    store=Store(tmp_path/"telegram-retry")
+    settings=SimpleNamespace(telegram_bot_token="token",telegram_chat_ids=["a"])
+    first=service._telegram_for_scan(settings,store)
+    result=first.send_prepared(lambda chat,attempt:PreparedTelegramMessage("dummy"))
+    assert posts==["a"] and result[0]["reason"]=="TELEGRAM_COOLDOWN"
+    assert Store(store.data_dir).telegram_cooldown_remaining()>590
+    second=service._telegram_for_scan(settings,Store(store.data_dir))
+    def forbidden(*a):
+        raise AssertionError("Future scan cannot reattempt before server Retry-After")
+    result2=second.send_prepared(forbidden)
+    assert posts==["a"] and result2[0]["reason"]=="TELEGRAM_COOLDOWN"
+    assert result2[0]["post_attempts"]==[]

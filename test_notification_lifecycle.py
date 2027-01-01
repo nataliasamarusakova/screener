@@ -150,7 +150,7 @@ def test_cancellation_message_has_requested_standalone_text_and_dot_decimal():
 
 def test_reversal_message_is_a_standalone_three_line_post():
     assert format_reversal_message("FILUSDT", "SHORT", "SHORT D", "LONG", "LONG A") == (
-        "🔄 <b>РАЗВОРОТ</b> — <code>FILUSDT</code>\n"
+        "🔄 <b>РАЗВОРОТ</b> — <code>FILUSDT</code> • контроль P1, историческая прибыльность не доказана\n"
         "SHORT D → LONG A\n"
         "Противоположный сценарий подтверждён закрытыми 1H-свечами."
     )
@@ -1082,3 +1082,99 @@ def test_later_recipient_revalidates_fresh_quote_after_original_snapshot_is_olde
     # The fresh check must not mutate the immutable entry reference frozen for recipient 1.
     assert result.technical["pre_send_market_price"] == 0.766
     assert result.technical["pre_send_market_price_at_ms"] < int(datetime.now(timezone.utc).timestamp() * 1000) - 30_000
+
+
+def test_other_exchange_pair_cannot_cancel_active_alert(tmp_path, monkeypatch):
+    import screener.service as service
+    FakeTelegram.sent = []
+    monkeypatch.setattr(service, "TelegramClient", FakeTelegram)
+    row = _enriched()[0]
+    store = Store(tmp_path / "wrong-pair")
+    _activate_short(store, row)
+    technical = _waiting_short(row, last_close=100.0).technical
+    technical["binance_symbol"] = "DIFFERENTUSDT"
+    assert _collect_notifications([], [], _settings(), store, False, False,
+                                  technical_by_symbol={row.symbol: technical}) == []
+    assert FakeTelegram.sent == []
+    assert len(store.active_notification_states(recipient_keys=[_recipient_key()])) == 1
+
+
+def test_persisted_pair_still_cancels_when_current_alias_changed(tmp_path, monkeypatch):
+    import screener.service as service
+    FakeTelegram.sent = []
+    monkeypatch.setattr(service, "TelegramClient", FakeTelegram)
+    row = _enriched()[0]
+    store = Store(tmp_path / "exact-pair")
+    _activate_short(store, row)
+    alias = _waiting_short(row, last_close=100.0).technical
+    alias["binance_symbol"] = "DIFFERENTUSDT"
+    exact = _waiting_short(row, last_close=0.7700).technical
+    outcomes = _collect_notifications([], [], _settings(), store, False, False,
+        technical_by_symbol={row.symbol: alias, "FILUSDT": exact})
+    assert len(outcomes) == len(FakeTelegram.sent) == 1
+    assert outcomes[0]["type"] == "cancellation"
+    assert "<code>FILUSDT</code>" in FakeTelegram.sent[0][0]
+
+
+def test_other_exchange_pair_cannot_reverse_active_alert(tmp_path, monkeypatch):
+    import screener.service as service
+    FakeTelegram.sent = []
+    monkeypatch.setattr(service, "TelegramClient", FakeTelegram)
+    rows = _enriched()
+    row = rows[0]
+    store = Store(tmp_path / "other-reversal")
+    _activate_short(store, row)
+    candidate = _confirmed_result(row, "LONG", "LONG A", level=.75, close=.77)
+    candidate.technical["binance_symbol"] = "DIFFERENTUSDT"
+    assert _collect_notifications([candidate], rows, _settings(), store, True, False) == []
+    assert FakeTelegram.sent == []
+    assert store.active_notification_states(recipient_keys=[_recipient_key()])[0]["direction"] == "SHORT"
+
+
+def test_source_timeout_reports_partial_when_p1_cancellation_requires_manual_review(tmp_path, monkeypatch):
+    from hashlib import sha256
+    import screener.service as service
+    from screener.coinalyze import CoinalyzeTimeoutError
+    from screener.history import ResearchHistory
+    from screener.models import Candle
+
+    settings = _settings()
+    settings.data_dir = tmp_path / "source-less-manual"
+    settings.dry_run = False
+    settings.p1 = {"scanner": {}}
+    settings.binance_base_url = "https://fapi.binance.com"
+    settings.binance_request_interval_sec = 0.0
+    settings.binance_http_proxy = None
+    settings.binance_vpn_enabled = False
+    FakeTelegram.sent = []
+    monkeypatch.setattr(service, "TelegramClient", FakeTelegram)
+    row = _enriched()[0]
+    store = Store(settings.data_dir)
+    _activate_short(store, row)
+    history = ResearchHistory(settings.data_dir)
+    base = sha256(b"PERPETUAL|prior-ambiguous-entry").hexdigest()
+    did = history.prepare_delivery(_recipient_key(), row.symbol, "LONG", "P1_ENTRY", base, clock_id=None,
+        intent={"event_key_sha256":base,"generation":0,"contract_type":"PERPETUAL",
+                "decision_id":"a"*32,"message_sha256":"b"*64,"action":"P1_ENTRY",
+                "quote_event_ms":1798859045000,"entry_reference":1.0})
+    history.finish_delivery(did, "UNKNOWN", reason="TELEGRAM_DELIVERY_UNKNOWN")
+    hour_open = (int(datetime.now(timezone.utc).timestamp()*1000)//3_600_000-1)*3_600_000
+    class FakeBinance:
+        def __init__(self,*args,**kwargs): pass
+        def fetch_candles(self, pair, *args, **kwargs):
+            assert pair == "FILUSDT"
+            return [Candle(hour_open,hour_open+3_599_999,.765,.78,.76,.77,1,1,1)]
+    monkeypatch.setattr(service, "BinanceClient", FakeBinance)
+    monkeypatch.setattr(service, "_record_signal_progress", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(service, "_fetch_with_flow_recovery",
+                        lambda *_: (_ for _ in ()).throw(CoinalyzeTimeoutError("timeout")))
+    result = service.run_scan_once(settings, dry_run=False)
+    assert result["status"] == "COINALYZE_TIMEOUT_MAINTENANCE_PARTIAL"
+    assert result["manual_review_required"] and result["manual_review_count"] == 1
+    assert result["maintenance"]["cancellations_checked"] == 1
+    assert not result["retryable_delivery_failures"]
+    assert not result["poll_state_updated"]
+    assert result["notifications"][0]["reason"] == "P1_PRIOR_CLAIM_MANUAL_REVIEW"
+    assert result["notifications"][0]["manual_review_required"]
+    assert FakeTelegram.sent == []
+    assert len(Store(settings.data_dir).active_notification_states(recipient_keys=[_recipient_key()])) == 1

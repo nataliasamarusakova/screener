@@ -10,3 +10,8 @@ data/runs.jsonl
 
 # Explicitly generated recovery backups from rearm_failed_notification.py
 *.bak
+
+# Abandoned pre-rename research atomic-write scratch files are not valid records.
+data/research_history/.*.tmp
+data/research_delivery/.*.tmp
+data/.schema-*

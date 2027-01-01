@@ -200,6 +200,7 @@ def test_fetch_table_uses_session_cookies_and_reads_the_saved_page(monkeypatch):
 
     class FakePage:
         def goto(self, target_url, *_args, **_kwargs):
+            self.url = target_url
             goto_calls.append(target_url)
             captured["url"] = target_url
             captured["wait_until"] = _kwargs.get("wait_until")
@@ -1641,10 +1642,11 @@ def test_cli_main_prints_complete_timeout_result_without_keyerror(tmp_path, monk
         },
     )
 
-    cli_module.main()
+    assert cli_module.main() == 2
     output = capsys.readouterr().out
     assert "Scan: COINALYZE_TIMEOUT_MAINTENANCE_OK | rows=0 | contract=UNKNOWN" in output
     assert "signals=0 | notifications=1 | alert_guard=COINALYZE_TIMEOUT_MAINTENANCE_ONLY" in output
+    assert "scan_health=INCOMPLETE" in output
 
 
 

@@ -670,7 +670,7 @@ def test_spot_candles_preserve_taker_buy_quote_volume(monkeypatch):
     from screener.binance import SpotMarketClient
 
     client = SpotMarketClient(min_interval_sec=0)
-    open_time = 1_700_000_000_000
+    open_time = 1_700_000_000_000 // 300_000 * 300_000
     raw = [[
         open_time, "1.0", "1.2", "0.9", "1.1", "100.0",
         open_time + 299_999, "110.0", 42, "55.0", "60.5", "0",
@@ -749,7 +749,7 @@ def test_spot_candles_raise_explicit_data_gap_instead_of_truncating(monkeypatch)
     from screener.binance import SpotDataError, SpotMarketClient
 
     client = SpotMarketClient(min_interval_sec=0)
-    start = 1_700_000_000_000
+    start = 1_700_000_000_000 // 300_000 * 300_000
     raw = []
     for opened in (start, start + 600_000):
         raw.append([

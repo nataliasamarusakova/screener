@@ -242,6 +242,17 @@ def test_degraded_retryable_cancellation_remains_active_and_retries_once(tmp_pat
                 return [{"chat_id":(chat_ids or self.chat_ids)[0],"sent":False,
                          "delivery_unknown":False,"permanent_failure":False,"error":"429"}]
             return super().send(message,chat_ids)
+        def send_prepared(self, prepare, chat_ids=None):
+            import hashlib
+            recipient=(chat_ids or self.chat_ids)[0]
+            prepared=prepare(recipient,1)
+            if prepared.text is None:
+                return [{"chat_id":recipient,"sent":False,"suppressed":True,"reason":prepared.reason}]
+            result=self.send(prepared.text,chat_ids)[0]
+            result["post_attempts"]=[{"attempt":1,"post_started_at_ms":int(datetime.now(timezone.utc).timestamp()*1000),
+                "payload_sha256":hashlib.sha256(prepared.text.encode()).hexdigest(),"decision_id":prepared.decision_id,
+                "outcome":"SENT" if result.get("sent") else "RATE_LIMIT_NOT_DELIVERED"}]
+            return [result]
     monkeypatch.setattr(service,"TelegramClient",TransientTelegram)
     first=service.run_scan_once(settings)
     assert first["retryable_delivery_failures"] is True

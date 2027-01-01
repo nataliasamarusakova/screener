@@ -231,3 +231,17 @@ def test_strategy_defaults_include_retest_age_three_and_oi_30m(tmp_path: Path, m
 def test_short_e_snapshot_tolerance_matches_actions_runner_delay_allowance():
     from screener.config import DEFAULT_P1_CONFIG
     assert DEFAULT_P1_CONFIG["scenario"]["snapshot_interval_tolerance_minutes"] == 10
+
+@pytest.mark.parametrize("name",["DRY_RUN","RESEARCH_GIT_DURABILITY","SCREENER_RESEARCH_ENABLED",
+    "SCREENER_RESEARCH_TELEGRAM_ENABLED","SCREENER_P1_CONTROL_TELEGRAM_ENABLED","BINANCE_VPN_ENABLED"])
+def test_invalid_boolean_never_silently_disables_safety(tmp_path,monkeypatch,name):
+    _set_required_secrets(monkeypatch)
+    monkeypatch.setenv(name,"tru")
+    with pytest.raises(ValueError,match=name):
+        load_settings(tmp_path)
+
+@pytest.mark.parametrize("value,expected",[("false",False),("0",False),("off",False),("TRUE",True),("yes",True),("1",True)])
+def test_explicit_dry_run_boolean(tmp_path,monkeypatch,value,expected):
+    _set_required_secrets(monkeypatch)
+    monkeypatch.setenv("DRY_RUN",value)
+    assert load_settings(tmp_path).dry_run is expected

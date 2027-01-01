@@ -148,7 +148,7 @@ def test_zero_state_mocked_cli_and_reject_wrong_state(tmp_path,monkeypatch,capsy
     cli.main()
     assert "Scan: OK" in capsys.readouterr().out
     assert not FakeTelegram.sent
-    assert json.loads((fresh/"state_schema.json").read_text())["state_schema"]=="1.2"
+    assert json.loads((fresh/"state_schema.json").read_text())["state_schema"]=="2.0"
     assert len(list((fresh/"candidate_observations").glob("????-??-??-??.jsonl")))==1
     wrong=tmp_path/"prior"; wrong.mkdir()
     original=b'{"old":true}\n'
@@ -171,7 +171,10 @@ def _open_active(store,opened,quote=False):
 
 def test_terminal_progress_retries_partial_shadow_model_write(tmp_path,monkeypatch):
     stamp=1_790_000_000_000//3600000*3600000
-    signal_open=stamp+60_000
+    # The fixture has no first-hour native history. Open in the final 5m
+    # bucket so no post-signal 5m remainder is expected; the test isolates
+    # recovery from a partial journal write, not missing-path semantics.
+    signal_open=stamp+55*60_000
     bar=Candle(stamp+3600000,stamp+7199999,100.,102.,99.8,101.,1,1,1)
     a,b=Store(tmp_path/"a"),Store(tmp_path/"b")
     for store in [a,b]:

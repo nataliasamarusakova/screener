@@ -59,23 +59,25 @@ def test_workflow_queues_pending_runs_and_does_not_commit_per_run_journal():
     assert "git add data/state_schema.json data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl" in workflow
     assert 'if [[ -f data/poll_state.json ]]; then' in workflow
     assert 'git add data/poll_state.json' in workflow
-    assert workflow.count('for journal in signal_evaluations signal_outcomes') == 3
+    journal_set = 'for journal in signal_evaluations signal_outcomes analytics_conflicts decision_attempts research_history research_delivery; do'
+    assert journal_set in workflow.split("backup_state() {", 1)[1].split('backup_state "$state_backup"', 1)[0]
+    assert journal_set in workflow.split('python -m screener.merge_state --source', 1)[1]
     assert 'git add "data/$journal/"' in workflow
     assert 'git add -A data/candidate_observations/' in workflow
     assert 'git add -A data/pre_send_rejections/' in workflow
     assert 'data/pre_send_rejections' in workflow
     assert 'cp -a "data/$journal/." "$state_backup/$journal/"' in workflow
-    assert 'rm -rf "$state_backup/$journal"' in workflow
+    assert workflow.index('backup_state "$next_backup"') < workflow.index('rm -rf "$previous_backup"')
     assert 'copy_candidate_observations_hourly "data/candidate_observations" "$state_backup/candidate_observations"' in workflow
     assert 'for journal in "$source_dir"/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-[0-9][0-9].jsonl' in workflow
     assert 'cp -a "data/candidate_observations/."' not in workflow
     assert "git add data/state_schema.json data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl data/runs.jsonl" not in workflow
-    assert "cp data/state_schema.json data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl" in workflow
+    assert "cp -a data/state_schema.json data/snapshots.jsonl data/market_rows.jsonl data/notifications.jsonl" in workflow
     assert "git rm --cached -f data/runs.jsonl" not in workflow
     assert "data/runs.jsonl" in gitignore
     assert "python -m screener.merge_state --source" in workflow
     assert "for attempt in 1 2 3 4 5" in workflow
-    assert 'git fetch --no-tags origin "$GITHUB_REF"' in workflow
+    assert 'git fetch --depth=1 --no-tags origin "$GITHUB_REF"' in workflow
     assert 'git reset --hard FETCH_HEAD' in workflow
     assert 'if: always()' in workflow
     assert 'if: always() && !cancelled()' not in workflow
@@ -220,3 +222,58 @@ def test_pre_send_rejection_journal_is_backed_up_before_remote_hard_reset():
     assert backup < reset
     assert 'mkdir -p "$state_backup/pre_send_rejections"' in workflow[:reset]
     assert 'git add -A data/pre_send_rejections/' in workflow
+
+def test_workflow_fresh_branch_checkout_contract_and_research_durability():
+    root = Path(__file__).resolve().parent
+    workflow = (root / ".github/workflows/screener.yml").read_text()
+    assert "ref: ${{ github.ref }}" in workflow
+    assert "if: github.ref_type == 'branch'" in workflow
+    assert "run: bash scripts/check_checkout_revision.sh" in workflow
+    assert workflow.index("Verify queued workflow and state contract") < workflow.index("Validate state schema before scanning") < workflow.index("Run full regression suite")
+    assert 'git diff --quiet "$SCREENER_SCAN_SOURCE_SHA" FETCH_HEAD -- .github/workflows/screener.yml screener scripts requirements.txt VERSION' in workflow
+    assert 'RESEARCH_GIT_DURABILITY: "true"' in workflow
+    assert "SCREENER_RESEARCH_ENABLED:" in workflow
+    assert "SCREENER_RESEARCH_TELEGRAM_ENABLED:" in workflow
+    assert "SCREENER_RESEARCH_NATIVE_ENABLED:" in workflow
+    assert "SCREENER_P1_CONTROL_TELEGRAM_ENABLED:" in workflow
+    assert 'SCREENER_STATE_BACKUP=%s' in workflow
+    artifact = workflow.split("- name: Preserve failed persistence state", 1)[1]
+    assert "steps.persist_state.outcome == 'failure'" in artifact
+    assert 'path: ${{ env.SCREENER_STATE_BACKUP }}' in artifact
+    assert 'retention-days: 7' in artifact
+    assert '\n          fi\n' in workflow
+
+def test_wireproxy_config_failure_redacts_raw_tool_output_and_removes_secret_files(tmp_path):
+    import base64
+    import os
+    import subprocess
+    import shutil
+
+    workflow = (Path(__file__).resolve().parent / ".github/workflows/screener.yml").read_text()
+    def step(name):
+        block = workflow.split("      - name: " + name + "\n", 1)[1]
+        block = block.split("\n      - name: ", 1)[0].split("        run: |\n", 1)[1]
+        return "\n".join(line[10:] for line in block.splitlines() if line.startswith("          ")) + "\n"
+
+    fake = tmp_path / ".local/bin/wireproxy"
+    fake.parent.mkdir(parents=True)
+    fake.write_text("#!/bin/sh\necho SYNTHETIC_REDACTION_CANARY >&2\nexit 1\n")
+    fake.chmod(0o755)
+    key = base64.b64encode(b"a" * 32).decode()
+    env_file = tmp_path / "github_env"
+    env = dict(os.environ, HOME=str(tmp_path), GITHUB_ENV=str(env_file),
+               WIREGUARD_CONF=f"[Interface]\nPrivateKey = {key}\n[Peer]\nPublicKey = {key}")
+    env.pop("VPN_DIR", None)
+    started = subprocess.run(["bash", "-c", step("Start Binance-only WireGuard proxy")], env=env, capture_output=True, text=True)
+    vpn_dir = Path(env_file.read_text().split("=", 1)[1].strip())
+    try:
+        assert started.returncode == 1
+        assert "configuration check failed" in started.stdout
+        assert "SYNTHETIC_REDACTION_CANARY" not in started.stdout + started.stderr
+        assert key not in started.stdout + started.stderr
+        assert (vpn_dir / "wg.conf").exists() and not (vpn_dir / "wireproxy.pid").exists()
+        stopped = subprocess.run(["bash", "-c", step("Stop Binance-only WireProxy")], env=dict(env, VPN_DIR=str(vpn_dir)), capture_output=True, text=True)
+        assert stopped.returncode == 0
+        assert not vpn_dir.exists()
+    finally:
+        shutil.rmtree(vpn_dir, ignore_errors=True)
